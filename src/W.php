@@ -90,6 +90,21 @@ final class W
         return $name($start) . ' 23-' . $name($end) . ' 7';
     }
 
+    /**
+     * Reads a cut-off label however it was typed ("OCT 8- 22", "November 9-22", "October 23-November 7")
+     * and returns the standard label for that period, or '' if it can't be read.
+     */
+    public static function cutOffLabel($label): string
+    {
+        $s = strtolower(trim((string) $label));
+        if ($s === '') return '';
+        $months = ['jan' => 1, 'feb' => 2, 'mar' => 3, 'apr' => 4, 'may' => 5, 'jun' => 6, 'jul' => 7, 'aug' => 8, 'sep' => 9, 'oct' => 10, 'nov' => 11, 'dec' => 12];
+        if (!preg_match('/([a-z]{3})[a-z]*\.?\s*(\d{1,2})/', $s, $m) || !isset($months[$m[1]])) return '';
+        $mo = $months[$m[1]]; $d = (int) $m[2];
+        if ($d < 1 || $d > 31) return '';
+        return self::cutOffFor(sprintf('2026-%02d-%02d', $mo, min($d, 28)));
+    }
+
     public static function blank($v): bool { return $v === '' || $v === null; }
 
     public static function norm($v): string

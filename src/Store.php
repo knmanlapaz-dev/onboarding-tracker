@@ -203,6 +203,128 @@ final class Store
             '. Give the app\'s service account edit rights in Data > Protect sheets and ranges.';
     }
 
+    // ===== Edits typed into the RECRUITMENT tab ===========================
+
+    /**
+     * Brings what encoders typed in RECRUITMENT into APPLICANTS:
+     *  - a new row (name filled, no known Applicant ID) becomes a new applicant; the ID is written back to column U;
+     *  - a changed cell in a known person's row updates that person (blank cells never wipe anything);
+     * then the person's rows in the other tabs are updated as usual. Runs at most every $minGap seconds.
+     */
+    /** False when a tab row's values are clearly under the wrong headers (e.g. an email under APPLICATION STATUS). */
+    public static function rowLooksRight(array $m): bool
+    {
+        $stage = trim((string) ($m['STAGE'] ?? ''));
+        $email = trim((string) ($m['EMAIL ADDRESS'] ?? ''));
+        $phone = trim((string) ($m['CONTACT NO.'] ?? ''));
+        $dept = trim((string) ($m['DEPARTMENT'] ?? ''));
+        $isPhone = fn($v) => (bool) preg_match('/^[\d\s+().\/-]{7,}$/', $v);
+        if ($stage !== '' && (str_contains($stage, '@') || $isPhone($stage) || !in_array(W::normalizeStage($stage), Config::STAGES, true))) return false;
+        if ($email !== '' && !str_contains($email, '@') && ($isPhone($email) || W::normalizeStage($email) !== '' && in_array(W::normalizeStage($email), Config::STAGES, true))) return false;
+        if ($phone !== '' && (str_contains($phone, '@') || preg_match('/[A-Za-z]{4,}/', $phone))) return false;
+        if ($dept !== '' && (str_contains($dept, '@') || $isPhone($dept) || preg_match('/^(FOR |DEPLOYED$|WITHDRAWN$)/i', $dept))) return false;
+        return true;
+    }
+
+    public function pullRecruitment(int $minGap = 20, int $max = 60): array
+    {
+        $stamp = sys_get_temp_dir() . '/obt_pull_' . md5(Config::spreadsheetId());
+        if ($minGap > 0 && is_file($stamp) && time() - filemtime($stamp) < $minGap) return ['skipped' => true];
+        @touch($stamp);
+        $spec = null;
+        foreach (Sync::specs() as $sp) if ($sp['name'] === 'RECRUITMENT') $spec = $sp;
+        if (!$spec || !$this->hasMaster() || !isset($this->sb->meta()['RECRUITMENT'])) return ['skipped' => true];
+
+        $this->lock();
+        try {
+            $data = $this->readAll();
+            $sync = new Sync($this->sb);
+            $rows = $sync->tabValues('RECRUITMENT') ?? [];
+            foreach (Sync::specs() as $sp) if ($sp['name'] === 'RECRUITMENT') $spec = $sp;   // columns as the tab's header shows them
+            $badRows = 0;
+            $byId = []; $byKey = [];
+            foreach ($data['records'] as $i => $r) {
+                $byId[$r['APPLICANT ID']] = $i;
+                foreach (W::otherIds($r) as $x) $byId[$x] = $i;
+                $byKey[W::nameKey($r['FULL NAME'] ?? '', $r['HIRING DATE'] ?? '')][] = $i;
+            }
+            $skipFields = ['CUT OFF', 'REQUIREMENTS STATUS', 'MISSING REQUIREMENTS'];
+            $now = new DateTimeImmutable('now');
+            $who = 'sheet edit (RECRUITMENT)';
+            $created = 0; $updated = 0; $notes = [];
+            foreach ($rows as $row) {
+                if ($created + $updated >= $max) break;
+                $name = trim((string) ($row[$spec['nameCol'] - 1] ?? ''));
+                if ($name === '' || str_starts_with($name, "\0")) continue;
+                $m = self::mapRow($spec, $row);
+                if (!self::rowLooksRight($m)) { $badRows++; continue; }   // values in the wrong columns: never copy them
+                $rowId = $m['APPLICANT ID'];
+                $idx = ($rowId !== '' && isset($byId[$rowId])) ? $byId[$rowId] : null;
+                if ($idx === null && $rowId === '') {
+                    $hits = $byKey[W::nameKey($name, $m['HIRING DATE'] ?? '')] ?? [];
+                    if (count($hits) === 1) $idx = $hits[0];
+                }
+                if ($idx !== null) {
+                    $rec = $data['records'][$idx];
+                    $before = $rec;
+                    $changed = false;
+                    foreach ($spec['fields'] as $f) {
+                        if (in_array($f, $skipFields, true)) continue;
+                        $v = (string) ($m[$f] ?? '');
+                        if ($v === '') continue;
+                        if ($f === 'STAGE' && !in_array($v, Config::STAGES, true)) continue;
+                        if (in_array($f, Config::DATE_FIELDS, true) && !preg_match('/^\d{4}-\d{2}-\d{2}$/', $v)) continue;
+                        if (Sync::same($v, $rec[$f] ?? '')) continue;
+                        $rec[$f] = $v;
+                        $changed = true;
+                    }
+                    if (!$changed && $rowId !== '') continue;
+                    if (in_array($rec['STAGE'], Config::EXIT_STAGES, true) && trim((string) ($rec['EXIT REASON'] ?? '')) === '') $rec['EXIT REASON'] = 'Set in RECRUITMENT tab';
+                    self::computeRequirements($rec, true);
+                    if ($changed) {
+                        $rec['UPDATED AT'] = W::iso($now);
+                        $rec['UPDATED BY'] = $who;
+                        $this->writeRecord($data, $rec, $data['rowNumbers'][$idx]);
+                        $this->logChanges($rec['APPLICANT ID'], $rec['FULL NAME'], $before, $rec, $who, $now, 'UPDATE');
+                        $data['records'][$idx] = $rec;
+                        $updated++;
+                    }
+                    $res = $sync->project($rec, []);
+                    $note = Sync::summary($res);
+                    if ($changed && $note && ($res['added'] || $res['removed'] || $res['moved'])) $this->logNote($rec, $who, $now, $note);
+                } else {
+                    $rec = self::blankRecord();
+                    foreach ($m as $k => $v) if (array_key_exists($k, $rec) && $v !== '') $rec[$k] = $v;
+                    $rec['APPLICANT ID'] = $rowId !== '' ? $rowId : W::uuid();
+                    if (!in_array($rec['STAGE'], Config::STAGES, true)) $rec['STAGE'] = Config::STAGES[0];
+                    if (in_array($rec['STAGE'], Config::EXIT_STAGES, true) && $rec['EXIT REASON'] === '') $rec['EXIT REASON'] = 'Set in RECRUITMENT tab';
+                    if ($rec['DATE ENCODED'] === '') $rec['DATE ENCODED'] = W::today();
+                    foreach (Config::REQUIREMENTS as $q) $rec[$q] = 'PENDING';
+                    $rec['CREATED AT'] = W::iso($now);
+                    $rec['UPDATED AT'] = W::iso($now);
+                    $rec['UPDATED BY'] = $who;
+                    $rec['IMPORTED FROM'] = 'typed in RECRUITMENT';
+                    self::computeRequirements($rec);
+                    $rn = $this->writeRecord($data, $rec, null);
+                    $data['records'][] = $rec;
+                    $data['rowNumbers'][] = $rn;
+                    $i = count($data['records']) - 1;
+                    $byId[$rec['APPLICANT ID']] = $i;
+                    $byKey[W::nameKey($rec['FULL NAME'], $rec['HIRING DATE'])][] = $i;
+                    $this->logChanges($rec['APPLICANT ID'], $rec['FULL NAME'], [], $rec, $who, $now, 'CREATE');
+                    $res = $sync->project($rec, []);
+                    $note = Sync::summary($res);
+                    if ($note) $this->logNote($rec, $who, $now, $note);
+                    $created++;
+                }
+            }
+            $this->sb->flush();
+            return ['created' => $created, 'updated' => $updated, 'skippedRows' => $badRows];
+        } finally {
+            $this->unlock();
+        }
+    }
+
     // ===== HISTORY ==========================================================
 
     private function histRow(DateTimeImmutable $when, string $user, string $id, string $name, string $action, string $field, string $change): array
@@ -510,12 +632,12 @@ final class Store
             $data = $this->readAll();
             $sync = new Sync($this->sb, $preview);
             $per = [];
-            foreach (Sync::specs() as $s) $per[$s['name']] = ['added' => 0, 'updated' => 0, 'removed' => 0];
+            foreach (Sync::specs() as $s) $per[$s['name']] = ['added' => 0, 'updated' => 0, 'removed' => 0, 'moved' => 0];
             $dup = 0;
             $slice = array_slice($data['records'], $offset, $limit);
             foreach ($slice as $rec) {
                 $res = $sync->project($rec, null);
-                foreach (['added', 'updated', 'removed'] as $k) foreach ($res[$k] as $t) $per[$t][$k]++;
+                foreach (['added', 'updated', 'removed', 'moved'] as $k) foreach ($res[$k] as $t) $per[$t][$k]++;
                 $dup += $res['duplicatesRemoved'];
             }
             $orphans = $preview ? $sync->orphans($data['records']) : [];

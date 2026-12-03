@@ -159,7 +159,7 @@ function cut(preview) {
 }
 function fmtTidy(d, preview) {
   var lines = [];
-  Object.keys(d.perTab).forEach(function (t) { var p = d.perTab[t]; lines.push(t + ': ' + p.added + ' to add, ' + p.updated + ' to update, ' + p.removed + ' to remove'); });
+  Object.keys(d.perTab).forEach(function (t) { var p = d.perTab[t]; lines.push(t + ': ' + p.added + ' to add, ' + p.updated + ' to update, ' + p.removed + ' to remove' + (p.moved ? ', ' + p.moved + ' to move to the right cut-off group' : '')); });
   lines.push('Duplicate rows ' + (preview ? 'to remove' : 'removed') + ': ' + d.duplicates);
   if (d.orphanCount) lines.push('Rows not in APPLICANTS (left as they are): ' + d.orphanCount + '\n  ' + d.orphans.slice(0, 8).join('\n  '));
   return lines.join('\n');
@@ -179,8 +179,8 @@ function tidy(preview) {
     show('out3', 'Tidying… ' + offset + ' done. Keep this page open.');
     post({action: 'tidy', preview: false, offset: offset}).then(function (d) {
       Object.keys(d.perTab).forEach(function (t) {
-        var a = total.perTab[t] || (total.perTab[t] = {added: 0, updated: 0, removed: 0});
-        a.added += d.perTab[t].added; a.updated += d.perTab[t].updated; a.removed += d.perTab[t].removed;
+        var a = total.perTab[t] || (total.perTab[t] = {added: 0, updated: 0, removed: 0, moved: 0});
+        a.added += d.perTab[t].added; a.updated += d.perTab[t].updated; a.removed += d.perTab[t].removed; a.moved += d.perTab[t].moved || 0;
       });
       total.duplicates += d.duplicates;
       total.skipped = (total.skipped || []).concat(d.skipped || []);

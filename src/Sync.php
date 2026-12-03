@@ -22,6 +22,61 @@ final class Sync
         $this->dry = $dry;
     }
 
+    /** Columns found from each tab's own header row (tab name => [col => field]). */
+    private static array $headerFields = [];
+
+    /** Header text (any spelling) => APPLICANTS field, for the RECRUITMENT / DIRECT EMPLOYEES layout. */
+    private const HEADER_ALIASES = [
+        'CUTOFF' => 'CUT OFF', 'HIRINGDATE' => 'HIRING DATE', 'DATEHIRED' => 'HIRING DATE', 'EMPLOYMENTSTATUS' => 'EMPLOYMENT STATUS',
+        'FULLNAME' => 'FULL NAME', 'NAME' => 'FULL NAME', 'EMPLOYEENAME' => 'FULL NAME', 'POSITION' => 'POSITION',
+        'DEPARTMENT' => 'DEPARTMENT', 'DEPT' => 'DEPARTMENT', 'CONTACTNO' => 'CONTACT NO.', 'CONTACTNUMBER' => 'CONTACT NO.',
+        'CONTACT' => 'CONTACT NO.', 'MOBILENO' => 'CONTACT NO.', 'EMAILADDRESS' => 'EMAIL ADDRESS', 'EMAIL' => 'EMAIL ADDRESS',
+        'APPLICATIONSTATUS' => 'STAGE', 'STATUS' => 'STAGE', 'BASICSALARY' => 'BASIC SALARY', 'SALARY' => 'BASIC SALARY',
+        'ALLOWANCES' => 'ALLOWANCES', 'ALLOWANCE' => 'ALLOWANCES', 'DEMINIMIS' => 'ALLOWANCES', 'DATEENCODED' => 'DATE ENCODED',
+        'ENCODEDBY' => 'ENCODED BY', 'SUPERVISOR' => 'SUPERVISOR APPROVAL', 'SUPERVISORAPPROVAL' => 'SUPERVISOR APPROVAL',
+        'MSJAM' => 'MS. JAM APPROVAL', 'MSJAMAPPROVAL' => 'MS. JAM APPROVAL', 'CONTRACTSTATUS' => 'CONTRACT STATUS',
+        'REQUIREMENTSSTATUS' => 'REQUIREMENTS STATUS', 'VERIFIEDBY' => 'VERIFIED BY', 'DATEVERIFIED' => 'DATE VERIFIED',
+    ];
+
+    /**
+     * Reads which column holds which field from the tab's header row, so the app follows the sheet even when
+     * its columns are in a different order. Returns null (keep the built-in layout) if the header is not recognised.
+     */
+    public static function fieldsFromHeader(array $spec, array $header): ?array
+    {
+        if (($spec['map'] ?? '') !== 'recruitment') return null;
+        $found = [];
+        foreach ($header as $c0 => $h) {
+            $c = $c0 + 1;
+            if ($c === $spec['idCol']) continue;
+            $k = preg_replace('/[^A-Z]/', '', strtoupper(preg_replace('/\(.*?\)/', '', (string) $h)));
+            if ($k === '') continue;
+            $f = self::HEADER_ALIASES[$k] ?? null;
+            if ($f === null) foreach (['ALLOWANCE' => 'ALLOWANCES', 'FULLNAME' => 'FULL NAME', 'SUPERVISOR' => 'SUPERVISOR APPROVAL', 'MSJAM' => 'MS. JAM APPROVAL'] as $pre => $ff) {
+                if (str_starts_with($k, $pre)) { $f = $ff; break; }
+            }
+            if ($f !== null && !in_array($f, $found, true)) $found[$c] = $f;
+        }
+        // Must recognise the key columns, otherwise trust the built-in layout.
+        foreach (['FULL NAME', 'HIRING DATE', 'STAGE', 'DEPARTMENT'] as $must) if (!in_array($must, $found, true)) return null;
+        if (count($found) < 8) return null;
+        // Fields the header does not show keep their usual column, if that column is not a recognised one.
+        foreach ($spec['fields'] as $c => $f) {
+            if (!in_array($f, $found, true) && !isset($found[$c]) && trim((string) ($header[$c - 1] ?? '')) === '') $found[$c] = $f;
+        }
+        ksort($found);
+        return $found;
+    }
+
+    private static function withFields(array $s, array $fields): array
+    {
+        $s['fields'] = $fields;
+        $s['nameCol'] = array_search('FULL NAME', $fields, true) ?: $s['nameCol'];
+        $s['dateCol'] = array_search('HIRING DATE', $fields, true) ?: $s['dateCol'];
+        if ($s['cutoffCol']) $s['cutoffCol'] = array_search('CUT OFF', $fields, true) ?: $s['cutoffCol'];
+        return $s;
+    }
+
     public static function specs(): array
     {
         $rec = [
@@ -59,6 +114,7 @@ final class Sync
         foreach ($all as $s) {
             if (!isset($r[$s['name']])) continue;
             $s['stages'] = $r[$s['name']];
+            if (isset(self::$headerFields[$s['name']])) $s = self::withFields($s, self::$headerFields[$s['name']]);
             $out[] = $s;
         }
         return $out;
@@ -87,6 +143,8 @@ final class Sync
         $forms = $formReqs ? $this->sb->read($formReqs, 'FORMULA') : [];
         $fi = 0;
         foreach ($specs as $k => $s) {
+            $hf = self::fieldsFromHeader($s, $fmt[$k * 2][0] ?? []);
+            if ($hf !== null) { self::$headerFields[$s['name']] = $hf; $s = self::withFields($s, $hf); }
             $header = trim((string) ($fmt[$k * 2][0][$s['idCol'] - 1] ?? ''));
             if ($header !== 'APPLICANT ID') {
                 if ($header !== '') throw new RuntimeException($s['name'] . ': column ' . W::colLetter($s['idCol']) . ' should be APPLICANT ID but is "' . $header . '".');
@@ -156,6 +214,17 @@ final class Sync
         return $st['merges'];
     }
 
+    /** The label of the merged CUT OFF group a row is in, or null if the row is not in one. */
+    private function groupLabel(array &$st, int $row): ?string
+    {
+        foreach ($this->merges($st) as [$t, $b]) {
+            if ($row < $t || $row > $b) continue;
+            $i = $t - $st['spec']['first'];
+            return ($i >= 0 && isset($st['values'][$i])) ? (string) $st['values'][$i][$st['spec']['cutoffCol'] - 1] : '';
+        }
+        return null;
+    }
+
     private function inMerge(array &$st, int $row): bool
     {
         foreach ($this->merges($st) as [$t, $b]) if ($row >= $t && $row <= $b) return true;
@@ -169,12 +238,21 @@ final class Sync
     {
         $ids = [$rec['APPLICANT ID'] => true];
         foreach (W::otherIds($rec) as $x) $ids[$x] = true;
-        $res = ['added' => [], 'updated' => [], 'removed' => [], 'duplicatesRemoved' => 0];
+        $res = ['added' => [], 'updated' => [], 'removed' => [], 'moved' => [], 'duplicatesRemoved' => 0];
         foreach (self::specs() as $spec) {
             $st = &$this->state($spec);
             if (!$st) { unset($st); continue; }
             $rows = $this->findRows($st, $rec, $ids);
             if (self::belongs($spec, $rec['STAGE'] ?? '')) {
+                // In tabs grouped by a merged CUT OFF label, a person under the wrong label is moved to the right group.
+                if ($rows && $spec['cutoffCol'] && $spec['remove'] === 'clear' && ($want = W::cutOffLabel($rec['CUT OFF'] ?? '')) !== '') {
+                    $label = $this->groupLabel($st, $spec['first'] + $rows[0]);
+                    if ($label !== null && W::cutOffLabel($label) !== $want) {
+                        foreach (array_reverse($rows) as $i) $this->removeRow($st, $i);
+                        $rows = [];
+                        $res['moved'][] = $spec['name'];
+                    }
+                }
                 if ($rows) {
                     if ($this->writeRow($st, $rows[0], $rec, false, $allowBlank)) $res['updated'][] = $spec['name'];
                     $extras = array_slice($rows, 1);
@@ -233,14 +311,17 @@ final class Sync
         return W::cellText($v);
     }
 
-    private static function same(string $want, $have): bool
+    public static function same(string $want, $have): bool
     {
         $w = trim(preg_replace("/^'/", '', $want));
         $h = trim((string) ($have ?? ''));
         if ($w === $h) return true;
-        // Numbers shown with separators (20,000.00 vs 20000)
-        $nw = str_replace([',', ' '], '', $w); $nh = str_replace([',', ' '], '', $h);
-        return is_numeric($nw) && is_numeric($nh) && (float) $nw == (float) $nh;
+        if (strcasecmp($w, $h) === 0) return true;
+        // Numbers shown with separators or a currency (Php 20,000.00 vs 20000), phone numbers that lost a leading 0
+        $clean = fn($x) => preg_replace('/^(php|₱|p)\.?/i', '', str_replace([',', ' '], '', $x));
+        $nw = $clean($w); $nh = $clean($h);
+        if (is_numeric($nw) && is_numeric($nh) && (float) $nw == (float) $nh) return true;
+        return false;
     }
 
     private function writeRow(array &$st, int $idx, array $rec, bool $isNew, ?array $allowBlank): bool
@@ -301,12 +382,12 @@ final class Sync
             return true;
         };
         if ($spec['cutoffCol'] && $spec['remove'] === 'clear') {
-            $cut = W::norm($rec['CUT OFF'] ?? '');
+            $cut = W::cutOffLabel($rec['CUT OFF'] ?? '') ?: W::norm($rec['CUT OFF'] ?? '');
             if ($cut !== '') {
                 foreach ($this->merges($st) as [$top, $bottom]) {
                     $li = $top - $spec['first'];
                     $label = ($li >= 0 && $li < count($st['values'])) ? ($st['values'][$li][$spec['cutoffCol'] - 1] ?? '') : '';
-                    if (W::norm($label) !== $cut) continue;
+                    if ((W::cutOffLabel($label) ?: W::norm($label)) !== $cut) continue;
                     for ($r = max($top, $spec['first']); $r <= $bottom; $r++) {
                         $i = $r - $spec['first'];
                         if ($i >= count($st['values']) || $blank($st['values'][$i])) return $this->reserve($st, $i);
@@ -359,7 +440,8 @@ final class Sync
     public static function summary(array $res): string
     {
         $parts = [];
-        if ($res['added']) $parts[] = 'added to ' . implode(' and ', $res['added']);
+        if (!empty($res['moved'])) $parts[] = 'moved to the right cut-off group in ' . implode(' and ', array_unique($res['moved']));
+        if ($res['added']) $parts[] = 'added to ' . implode(' and ', array_diff($res['added'], $res['moved'] ?? []) ?: $res['added']);
         if ($res['removed']) $parts[] = 'removed from ' . implode(' and ', $res['removed']);
         if ($res['updated'] && !$res['added'] && !$res['removed']) $parts[] = 'updated in ' . implode(', ', $res['updated']);
         if ($res['duplicatesRemoved']) $parts[] = $res['duplicatesRemoved'] . ' duplicate row(s) removed';
