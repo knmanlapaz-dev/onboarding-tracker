@@ -493,6 +493,7 @@ final class Sync
             // RECRUITMENT keeps everyone who has been there (they are never taken out). People who only ever
             // existed in the other tabs (e.g. older direct hires) are not added to it.
             if ($spec['name'] === 'RECRUITMENT' && !$rows && !self::recruitmentPerson($rec)) $wanted = false;
+            if (Config::COPY_ONLY && $rows) $wanted = true;          // already there: keep the row and keep it up to date
             if ($wanted) {
                 // In tabs grouped by a merged CUT OFF label, a person under the wrong label is moved to the right group.
                 if ($this->regroup && $rows && $spec['cutoffCol'] && $spec['remove'] === 'clear' && ($want = W::cutOffLabel($rec['CUT OFF'] ?? '')) !== '') {
@@ -505,7 +506,7 @@ final class Sync
                 }
                 if ($rows) {
                     if ($this->writeRow($st, $rows[0], $rec, false, $allowBlank)) $res['updated'][] = $spec['name'];
-                    $extras = array_slice($rows, 1);
+                    $extras = Config::COPY_ONLY ? [] : array_slice($rows, 1);   // copy only: never delete, even duplicates
                     rsort($extras);
                     foreach ($extras as $i) $this->removeRow($st, $i);
                     $res['duplicatesRemoved'] += count($extras);

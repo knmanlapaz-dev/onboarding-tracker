@@ -35,6 +35,12 @@ final class Config
     public const REQUIREMENT_VALUES = ['PENDING', 'COMPLETE', 'N/A'];
 
     /** Which sheet tabs a person appears in, by stage. */
+    /**
+     * Copy only (person's rule, 2026-12-03): when someone's stage changes they are COPIED to the new tab and
+     * their existing rows stay where they are (and keep being updated). Nothing is ever removed from a tab.
+     */
+    public const COPY_ONLY = true;
+
     public const TAB_RULES = [
         // Everyone stays in RECRUITMENT whatever their stage (person's rule, 2026-12-03); other tabs get a copy.
         'RECRUITMENT' => self::STAGES,
