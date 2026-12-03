@@ -323,9 +323,6 @@ final class GoogleSheets implements SheetBackend
         if ($sourceRow) $req[] = ['copyPaste' => ['source' => $rng($sourceRow, $sourceRow), 'destination' => $rng($first, $last), 'pasteType' => 'PASTE_FORMAT']];
         foreach ($groups as [$t, $b]) {
             if ($b > $t) $req[] = ['mergeCells' => ['range' => $rng($t, $b), 'mergeType' => 'MERGE_ALL']];
-            if ($b - $t + 1 < 8) $req[] = ['repeatCell' => ['range' => $rng($t, $b),       // too short for sideways text
-                'cell' => ['userEnteredFormat' => ['textRotation' => ['angle' => 0], 'wrapStrategy' => 'WRAP', 'verticalAlignment' => 'MIDDLE', 'horizontalAlignment' => 'CENTER']],
-                'fields' => 'userEnteredFormat(textRotation,wrapStrategy,verticalAlignment,horizontalAlignment)']];
         }
         $req[] = ['updateDimensionProperties' => ['range' => ['sheetId' => $sid, 'dimension' => 'ROWS', 'startIndex' => $first - 1, 'endIndex' => $last],
             'properties' => ['pixelSize' => 21], 'fields' => 'pixelSize']];
