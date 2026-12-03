@@ -1,0 +1,164 @@
+<?php
+/**
+ * Owner-only setup page: connection check, first import into APPLICANTS, and tab tidy-up.
+ * Protected by the SETUP_KEY environment variable (the main app has no sign-in, by request).
+ */
+require __DIR__ . '/../src/bootstrap.php';
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    same_origin_or_die();
+    $in = json_in();
+    $key = Config::env('SETUP_KEY');
+    if (!app_demo()) {
+        if ($key === '') json_out(['ok' => false, 'error' => 'Set the SETUP_KEY environment variable on your host first (any long password), then reload.'], 403);
+        if (!hash_equals($key, (string) ($in['key'] ?? ''))) { usleep(800000); json_out(['ok' => false, 'error' => 'Wrong setup key.'], 403); }
+    }
+    @set_time_limit(300);
+    try {
+        $sb = app_backend();
+        $store = new Store($sb);
+        switch ($in['action'] ?? '') {
+            case 'status':
+                $meta = $sb->meta(true);
+                $tabs = [];
+                foreach (Sync::specs() as $s) $tabs[$s['name']] = isset($meta[$s['name']]);
+                $count = $store->hasMaster() ? count($store->readAll()['records']) : null;
+                json_out(['ok' => true, 'demo' => app_demo(),
+                    'account' => $sb instanceof GoogleSheets ? $sb->serviceAccountEmail() : 'demo',
+                    'sheetUrl' => $sb->url(), 'tabs' => $tabs, 'applicants' => $count,
+                    'hasHistory' => isset($meta[Config::HISTORY])]);
+            case 'import':
+                json_out($store->import(!empty($in['preview'])));
+            case 'tidy':
+                $preview = !empty($in['preview']);
+                json_out($store->tidy($preview, max(0, (int) ($in['offset'] ?? 0)), $preview ? 1000000 : 15));
+            default:
+                json_out(['ok' => false, 'error' => 'Unknown action'], 400);
+        }
+    } catch (Throwable $e) {
+        error_log('[onboarding setup] ' . $e->getMessage());
+        json_out(['ok' => false, 'error' => $e->getMessage()], 500);
+    }
+}
+header('Content-Type: text/html; charset=utf-8');
+header('X-Frame-Options: DENY');
+header('Referrer-Policy: no-referrer');
+?><!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Setup · Onboarding Tracker</title>
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+  :root { --bg:#f5f7fb; --card:#fff; --ink:#0f172a; --muted:#64748b; --line:#e2e8f0; --brand:#2563eb; --ok:#16a34a; --bad:#dc2626; --warn:#b45309; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.55 Inter,-apple-system,"Segoe UI",Roboto,Arial,sans-serif; color:var(--ink); background:var(--bg); }
+  .wrap { max-width: 760px; margin: 0 auto; padding: 32px 16px 64px; }
+  h1 { font-size: 22px; margin: 0 0 4px; } .sub { color: var(--muted); margin: 0 0 24px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px; margin-bottom: 16px; box-shadow: 0 1px 2px rgba(15,23,42,.05); }
+  .card h2 { font-size: 16px; margin: 0 0 6px; display: flex; gap: 10px; align-items: center; }
+  .num { width: 24px; height: 24px; border-radius: 50%; background: #eff6ff; color: var(--brand); display: grid; place-items: center; font-size: 12px; font-weight: 700; }
+  p { margin: 6px 0 12px; color: #334155; }
+  input { width: 100%; height: 40px; border: 1px solid var(--line); border-radius: 10px; padding: 0 12px; font: inherit; }
+  button { height: 38px; border-radius: 10px; border: 1px solid var(--line); background: #fff; padding: 0 14px; font: inherit; font-weight: 600; cursor: pointer; margin: 4px 6px 4px 0; }
+  button.primary { background: var(--brand); border-color: var(--brand); color: #fff; }
+  button:disabled { opacity: .5; cursor: default; }
+  pre { background: #0b1220; color: #e2e8f0; border-radius: 10px; padding: 12px 14px; white-space: pre-wrap; font-size: 12.5px; margin: 10px 0 0; min-height: 20px; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); }
+  ul { margin: 6px 0; padding-left: 20px; } a { color: var(--brand); }
+  .row { display: flex; gap: 8px; } .row input { flex: 1; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Onboarding Tracker setup</h1>
+  <p class="sub">For the owner. Run these once after connecting your Google Sheet. <a href="./">Back to the app</a></p>
+
+  <div class="card">
+    <h2><span class="num">1</span>Connect</h2>
+    <p>Enter the setup key you set on your host (SETUP_KEY). It is only used on this page.</p>
+    <div class="row"><input id="key" type="password" autocomplete="current-password" placeholder="Setup key"><button class="primary" onclick="status()">Check connection</button></div>
+    <pre id="out1"></pre>
+  </div>
+
+  <div class="card">
+    <h2><span class="num">2</span>Copy everyone into APPLICANTS</h2>
+    <p>Creates the APPLICANTS and HISTORY tabs (if missing) and copies each person from RECRUITMENT, ONBOARDING, COMPLETE REQUIREMENTS, DIRECT EMPLOYEES 2026 and WITHDRAW, one row per person. Your tabs are only read. Safe to run again: people already copied are skipped.</p>
+    <button onclick="imp(true)">Preview</button><button class="primary" onclick="imp(false)">Copy now</button>
+    <pre id="out2"></pre>
+  </div>
+
+  <div class="card">
+    <h2><span class="num">3</span>Tidy up the tabs</h2>
+    <p>Puts each person in exactly the tabs their stage belongs to (one row each), moves rows that are in the wrong tab and removes duplicate rows. <b>Make a copy of the spreadsheet first</b> (File &gt; Make a copy). Preview changes nothing.</p>
+    <button onclick="tidy(true)">Preview</button><button class="primary" onclick="tidy(false)">Tidy up now</button>
+    <pre id="out3"></pre>
+  </div>
+</div>
+<script>
+function $(id) { return document.getElementById(id); }
+try { $('key').value = sessionStorage.getItem('obt_setup_key') || ''; } catch (e) {}
+function post(body) {
+  body.key = $('key').value;
+  try { sessionStorage.setItem('obt_setup_key', body.key); } catch (e) {}
+  return fetch('setup.php', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)})
+    .then(function (r) { return r.json(); })
+    .then(function (d) { if (!d.ok) throw new Error(d.error || 'Failed'); return d; });
+}
+function busy(on) { document.querySelectorAll('button').forEach(function (b) { b.disabled = on; }); }
+function show(id, text, cls) { $(id).textContent = text; $(id).className = cls || ''; }
+function status() {
+  busy(true); show('out1', 'Checking…');
+  post({action: 'status'}).then(function (d) {
+    var lines = [d.demo ? 'DEMO MODE: no Google key is set, so this uses a practice copy.' : 'Connected as ' + d.account];
+    lines.push('Spreadsheet: ' + d.sheetUrl);
+    Object.keys(d.tabs).forEach(function (t) { lines.push((d.tabs[t] ? '✓ ' : '✗ missing: ') + t); });
+    lines.push(d.applicants === null ? 'APPLICANTS tab: not created yet (step 2 creates it)' : 'APPLICANTS: ' + d.applicants + ' people');
+    show('out1', lines.join('\n'));
+  }).catch(function (e) { show('out1', e.message, 'bad'); }).finally(function () { busy(false); });
+}
+function imp(preview) {
+  if (!preview && !confirm('Copy everyone into the APPLICANTS tab now?')) return;
+  busy(true); show('out2', preview ? 'Reading the tabs…' : 'Copying… this can take a minute.');
+  post({action: 'import', preview: preview}).then(function (d) {
+    show('out2', (preview ? 'PREVIEW (nothing changed)\n' : 'DONE\n') + d.message);
+  }).catch(function (e) { show('out2', e.message, 'bad'); }).finally(function () { busy(false); });
+}
+function fmtTidy(d, preview) {
+  var lines = [];
+  Object.keys(d.perTab).forEach(function (t) { var p = d.perTab[t]; lines.push(t + ': ' + p.added + ' to add, ' + p.updated + ' to update, ' + p.removed + ' to remove'); });
+  lines.push('Duplicate rows ' + (preview ? 'to remove' : 'removed') + ': ' + d.duplicates);
+  if (d.orphanCount) lines.push('Rows not in APPLICANTS (left as they are): ' + d.orphanCount + '\n  ' + d.orphans.slice(0, 8).join('\n  '));
+  return lines.join('\n');
+}
+function tidy(preview) {
+  if (!preview && !confirm('Tidy up the tabs now? Make sure you have a backup copy of the spreadsheet.')) return;
+  busy(true);
+  if (preview) {
+    show('out3', 'Working out the changes…');
+    post({action: 'tidy', preview: true}).then(function (d) {
+      show('out3', 'PREVIEW for ' + d.total + ' applicants (nothing changed)\n' + fmtTidy(d, true) + '\n\nIf this looks right, click "Tidy up now".');
+    }).catch(function (e) { show('out3', e.message, 'bad'); }).finally(function () { busy(false); });
+    return;
+  }
+  var total = {perTab: {}, duplicates: 0, orphans: [], orphanCount: 0};
+  (function step(offset) {
+    show('out3', 'Tidying… ' + offset + ' done. Keep this page open.');
+    post({action: 'tidy', preview: false, offset: offset}).then(function (d) {
+      Object.keys(d.perTab).forEach(function (t) {
+        var a = total.perTab[t] || (total.perTab[t] = {added: 0, updated: 0, removed: 0});
+        a.added += d.perTab[t].added; a.updated += d.perTab[t].updated; a.removed += d.perTab[t].removed;
+      });
+      total.duplicates += d.duplicates;
+      if (d.done < d.total) return step(d.done);
+      show('out3', 'DONE for ' + d.total + ' applicants\n' + fmtTidy(total, false), 'ok');
+      busy(false);
+    }).catch(function (e) { show('out3', 'Stopped at ' + offset + ': ' + e.message + '\nClick "Tidy up now" again to continue (it is safe to repeat).', 'bad'); busy(false); });
+  })(0);
+}
+</script>
+</body>
+</html>

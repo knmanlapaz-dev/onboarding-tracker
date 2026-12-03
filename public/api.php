@@ -1,0 +1,45 @@
+<?php
+/** JSON API used by the web page. No sign-in (by request): anyone with the link can view and edit. */
+require __DIR__ . '/../src/bootstrap.php';
+
+$fn = $_GET['fn'] ?? '';
+try {
+    $store = new Store(app_backend());
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') same_origin_or_die();
+    switch ($fn) {
+        case 'bootstrap':
+            $has = $store->hasMaster();
+            json_out([
+                'ok' => true,
+                'demo' => app_demo(),
+                'setupNeeded' => !$has,
+                'sheetUrl' => $store->sb->url($has ? Config::MASTER : null),
+                'activity' => $has ? $store->recentActivity(25) : [],
+                'config' => [
+                    'title' => Config::APP_TITLE, 'stages' => Config::STAGES, 'exitStages' => Config::EXIT_STAGES,
+                    'lists' => Config::LISTS, 'requirements' => Config::REQUIREMENTS,
+                    'requirementValues' => Config::REQUIREMENT_VALUES, 'dateFields' => Config::DATE_FIELDS,
+                ],
+                'records' => $has ? $store->readAll()['records'] : [],
+            ]);
+        case 'list':
+            json_out(['ok' => true, 'records' => $store->readAll()['records'], 'activity' => $store->recentActivity(25)]);
+        case 'history':
+            json_out(['ok' => true, 'items' => $store->history((string) ($_GET['id'] ?? ''))]);
+        case 'save':
+            if ($_SERVER['REQUEST_METHOD'] !== 'POST') json_out(['ok' => false, 'error' => 'POST required'], 405);
+            $in = json_in();
+            $patch = is_array($in['patch'] ?? null) ? $in['patch'] : [];
+            json_out($store->save(
+                isset($in['id']) && $in['id'] !== '' ? (string) $in['id'] : null,
+                $patch,
+                isset($in['expectedUpdatedAt']) ? (string) $in['expectedUpdatedAt'] : null,
+                (string) ($in['actor'] ?? '')
+            ));
+        default:
+            json_out(['ok' => false, 'error' => 'Unknown action'], 404);
+    }
+} catch (Throwable $e) {
+    error_log('[onboarding] ' . $e->getMessage() . ' @ ' . $e->getFile() . ':' . $e->getLine());
+    json_out(['ok' => false, 'error' => $e->getMessage()], 500);
+}

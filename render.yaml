@@ -1,0 +1,16 @@
+# One-click setup on Render (render.com): New > Blueprint, pick this repository.
+services:
+  - type: web
+    name: onboarding-tracker
+    runtime: docker
+    plan: free
+    healthCheckPath: /health.php
+    envVars:
+      - key: SPREADSHEET_ID
+        value: 1lAEtgQ_fnxQ3zB2JgsBzaumk7B6sN73NbDgPJcmk6xI
+      - key: SHEET_TIMEZONE
+        value: Asia/Manila
+      - key: SETUP_KEY
+        generateValue: true
+      - key: GOOGLE_SERVICE_ACCOUNT_JSON
+        sync: false

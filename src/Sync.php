@@ -1,0 +1,379 @@
+<?php
+/**
+ * SHEET TAB SYNC
+ * APPLICANTS is the master list (one row per person). This keeps the working tabs in line with it:
+ *   active stages -> RECRUITMENT + ONBOARDING
+ *   DEPLOYED      -> DIRECT EMPLOYEES 2026 + COMPLETE REQUIREMENTS
+ *   exits         -> WITHDRAW            (change in Config::TAB_RULES)
+ * Rules: a person is found by APPLICANT ID (or OTHER IDS; a row with no ID is claimed by
+ * name + hiring date). One row per tab. A stage change MOVES rows. IDs never change.
+ * Removing: RECRUITMENT / DIRECT EMPLOYEES rows are cleared (column A CUT OFF is merged),
+ * ONBOARDING / COMPLETE REQUIREMENTS / WITHDRAW rows are deleted.
+ */
+final class Sync
+{
+    private SheetBackend $sb;
+    public bool $dry;
+    private array $tabs = [];
+
+    public function __construct(SheetBackend $sb, bool $dry = false)
+    {
+        $this->sb = $sb;
+        $this->dry = $dry;
+    }
+
+    public static function specs(): array
+    {
+        $rec = [
+            1 => 'CUT OFF', 2 => 'HIRING DATE', 3 => 'EMPLOYMENT STATUS', 4 => 'FULL NAME', 5 => 'POSITION', 6 => 'DEPARTMENT',
+            7 => 'CONTACT NO.', 8 => 'EMAIL ADDRESS', 9 => 'STAGE', 10 => 'BASIC SALARY', 11 => 'ALLOWANCES', 12 => 'DATE ENCODED',
+            13 => 'ENCODED BY', 14 => 'SUPERVISOR APPROVAL', 15 => 'MS. JAM APPROVAL', 16 => 'CONTRACT STATUS',
+            18 => 'REQUIREMENTS STATUS', 19 => 'VERIFIED BY', 20 => 'DATE VERIFIED',
+        ];
+        $onb = [
+            1 => 'DATE ENCODED', 2 => 'ENCODED BY', 3 => 'HIRING DATE', 4 => 'CONTRACT STATUS', 7 => 'FULL NAME', 8 => 'POSITION',
+            9 => 'DEPARTMENT', 10 => 'EMPLOYMENT STATUS', 11 => 'BASIC SALARY', 12 => 'ALLOWANCES', 13 => 'CONTACT NO.',
+            14 => 'EMAIL ADDRESS', 15 => 'ASSIGNED TO', 16 => 'STAGE', 17 => 'REQUIREMENTS STATUS', 18 => 'MISSING REQUIREMENTS',
+            38 => 'LAST SUBMISSION RECEIVED', 39 => 'LAST FOLLOW-UP SENT', 40 => 'FOLLOW-UP COUNT',
+        ];
+        foreach (Config::REQUIREMENTS as $i => $q) $onb[19 + $i] = $q;   // S .. AK
+        $wd = [
+            1 => 'CUT OFF', 2 => 'HIRING DATE', 3 => 'EMPLOYMENT STATUS', 4 => 'FULL NAME', 5 => 'POSITION', 6 => 'DEPARTMENT',
+            7 => 'STAGE', 8 => 'BASIC SALARY', 9 => 'ALLOWANCES', 10 => 'DATE ENCODED', 11 => 'ENCODED BY',
+            14 => 'CONTRACT STATUS', 15 => 'EXIT REASON',
+        ];
+        $r = Config::TAB_RULES;
+        $all = [
+            ['name' => 'RECRUITMENT', 'headerRow' => 4, 'first' => 5, 'width' => 21, 'idCol' => 21, 'nameCol' => 4, 'dateCol' => 2,
+                'fields' => $rec, 'cutoffCol' => 1, 'remove' => 'clear', 'map' => 'recruitment', 'formulaCols' => []],
+            ['name' => 'ONBOARDING', 'headerRow' => 1, 'first' => 2, 'width' => 43, 'idCol' => 6, 'nameCol' => 7, 'dateCol' => 3,
+                'fields' => $onb, 'cutoffCol' => 0, 'remove' => 'delete', 'map' => 'onboarding', 'formulaCols' => [5]],
+            ['name' => 'COMPLETE REQUIREMENTS', 'headerRow' => 1, 'first' => 2, 'width' => 43, 'idCol' => 6, 'nameCol' => 7, 'dateCol' => 3,
+                'fields' => $onb, 'cutoffCol' => 0, 'remove' => 'delete', 'map' => 'onboarding', 'formulaCols' => [5]],
+            ['name' => 'DIRECT EMPLOYEES 2026', 'headerRow' => 4, 'first' => 5, 'width' => 21, 'idCol' => 21, 'nameCol' => 4, 'dateCol' => 2,
+                'fields' => $rec, 'cutoffCol' => 1, 'remove' => 'clear', 'map' => 'recruitment', 'defaultStage' => 'DEPLOYED', 'formulaCols' => []],
+            ['name' => 'WITHDRAW', 'headerRow' => 2, 'first' => 3, 'width' => 16, 'idCol' => 16, 'nameCol' => 4, 'dateCol' => 2,
+                'fields' => $wd, 'cutoffCol' => 1, 'remove' => 'delete', 'map' => 'withdraw', 'defaultStage' => 'WITHDRAWN', 'formulaCols' => []],
+        ];
+        $out = [];
+        foreach ($all as $s) {
+            if (!isset($r[$s['name']])) continue;
+            $s['stages'] = $r[$s['name']];
+            $out[] = $s;
+        }
+        return $out;
+    }
+
+    // ===== Loading tab contents (cached for one run) ========================
+
+    /** Loads every tab in three API calls. */
+    public function loadAll(): void
+    {
+        $meta = $this->sb->meta();
+        $specs = array_values(array_filter(self::specs(), fn($s) => isset($meta[$s['name']]) && !array_key_exists($s['name'], $this->tabs)));
+        foreach (self::specs() as $s) if (!isset($meta[$s['name']])) $this->tabs[$s['name']] = null;
+        if (!$specs) return;
+        $reqs = [];
+        foreach ($specs as $s) {
+            $reqs[] = [$s['name'], $s['headerRow'], $s['headerRow'], $s['width']];
+            $reqs[] = [$s['name'], $s['first'], null, $s['width']];
+        }
+        $fmt = $this->sb->read($reqs, 'FORMATTED_VALUE');
+        $rawReqs = [];
+        foreach ($specs as $s) $rawReqs[] = [$s['name'], $s['first'], null, $s['width']];
+        $raw = $this->sb->read($rawReqs, 'UNFORMATTED_VALUE');
+        $formReqs = [];
+        foreach ($specs as $s) foreach ($s['formulaCols'] as $c) $formReqs[] = [$s['name'], $s['first'], $s['first'], $c];
+        $forms = $formReqs ? $this->sb->read($formReqs, 'FORMULA') : [];
+        $fi = 0;
+        foreach ($specs as $k => $s) {
+            $header = trim((string) ($fmt[$k * 2][0][$s['idCol'] - 1] ?? ''));
+            if ($header !== 'APPLICANT ID') {
+                if ($header !== '') throw new RuntimeException($s['name'] . ': column ' . W::colLetter($s['idCol']) . ' should be APPLICANT ID but is "' . $header . '".');
+                if (!$this->dry) $this->sb->write($s['name'], $s['headerRow'], $s['idCol'], ['APPLICANT ID']);
+            }
+            $dateCols = [];
+            foreach ($s['fields'] as $c => $f) if (in_array($f, Config::DATE_FIELDS, true)) $dateCols[$c] = true;
+            $rows = $fmt[$k * 2 + 1];
+            $rawRows = $raw[$k];
+            $values = [];
+            foreach ($rows as $i => $row) {
+                $v = [];
+                foreach ($row as $c0 => $cell) {
+                    $v[] = isset($dateCols[$c0 + 1]) ? W::dateIn($rawRows[$i][$c0] ?? $cell) : W::text($cell);
+                }
+                $values[] = $v;
+            }
+            $hasFormula = [];
+            foreach ($s['formulaCols'] as $c) {
+                $f = (string) ($forms[$fi++][0][$c - 1] ?? '');
+                $hasFormula[$c] = str_starts_with($f, '=');
+            }
+            $this->tabs[$s['name']] = ['spec' => $s, 'values' => $values, 'lastLoaded' => $s['first'] + count($values) - 1,
+                'merges' => null, 'hasFormula' => $hasFormula];
+        }
+    }
+
+    private function &state(array $spec)
+    {
+        if (!array_key_exists($spec['name'], $this->tabs)) $this->loadAll();
+        return $this->tabs[$spec['name']];
+    }
+
+    /** Values of a tab, for the importer. */
+    public function tabValues(string $name): ?array
+    {
+        foreach (self::specs() as $s) {
+            if ($s['name'] === $name) { $st = &$this->state($s); return $st ? $st['values'] : null; }
+        }
+        return null;
+    }
+
+    private function merges(array &$st): array
+    {
+        if ($st['merges'] === null) {
+            $c = $st['spec']['cutoffCol'];
+            $st['merges'] = [];
+            if ($c) {
+                foreach ($this->sb->meta(true)[$st['spec']['name']]['merges'] ?? [] as [$top, $bottom, $left, $right]) {
+                    if ($left <= $c && $c <= $right && $bottom > $top) $st['merges'][] = [$top, $bottom];
+                }
+            }
+        }
+        return $st['merges'];
+    }
+
+    private function inMerge(array &$st, int $row): bool
+    {
+        foreach ($this->merges($st) as [$t, $b]) if ($row >= $t && $row <= $b) return true;
+        return false;
+    }
+
+    // ===== Projection: APPLICANTS record -> tabs ============================
+
+    /** Makes the tabs match one record. allowBlank: fields that may be cleared in the tabs. */
+    public function project(array $rec, ?array $allowBlank = null): array
+    {
+        $ids = [$rec['APPLICANT ID'] => true];
+        foreach (W::otherIds($rec) as $x) $ids[$x] = true;
+        $res = ['added' => [], 'updated' => [], 'removed' => [], 'duplicatesRemoved' => 0];
+        foreach (self::specs() as $spec) {
+            $st = &$this->state($spec);
+            if (!$st) { unset($st); continue; }
+            $rows = $this->findRows($st, $rec, $ids);
+            if (self::belongs($spec, $rec['STAGE'] ?? '')) {
+                if ($rows) {
+                    if ($this->writeRow($st, $rows[0], $rec, false, $allowBlank)) $res['updated'][] = $spec['name'];
+                    $extras = array_slice($rows, 1);
+                    rsort($extras);
+                    foreach ($extras as $i) $this->removeRow($st, $i);
+                    $res['duplicatesRemoved'] += count($extras);
+                } else {
+                    $idx = $this->newRowIndex($st, $rec);
+                    $this->writeRow($st, $idx, $rec, true, $allowBlank);
+                    $res['added'][] = $spec['name'];
+                }
+            } elseif ($rows) {
+                rsort($rows);
+                foreach ($rows as $i) $this->removeRow($st, $i);
+                $res['removed'][] = $spec['name'];
+            }
+            unset($st);
+        }
+        if (!$this->dry) $this->sb->flush();
+        return $res;
+    }
+
+    public static function belongs(array $spec, string $stage): bool
+    {
+        if (!in_array($stage, Config::STAGES, true)) return in_array(Config::STAGES[0], $spec['stages'], true);
+        return in_array($stage, $spec['stages'], true);
+    }
+
+    private function findRows(array &$st, array $rec, array $ids): array
+    {
+        $spec = $st['spec'];
+        $out = [];
+        foreach ($st['values'] as $i => $v) {
+            $id = trim((string) ($v[$spec['idCol'] - 1] ?? ''));
+            if ($id !== '' && isset($ids[$id])) $out[] = $i;
+        }
+        if (trim((string) ($rec['FULL NAME'] ?? '')) !== '') {
+            $key = W::nameKey($rec['FULL NAME'], $rec['HIRING DATE'] ?? '');
+            foreach ($st['values'] as $i => $v) {
+                if (trim((string) ($v[$spec['idCol'] - 1] ?? '')) !== '') continue;
+                $nm = (string) ($v[$spec['nameCol'] - 1] ?? '');
+                if (trim($nm) === '' || str_starts_with($nm, "\0")) continue;
+                if (W::nameKey($nm, $v[$spec['dateCol'] - 1] ?? '') === $key) $out[] = $i;
+            }
+        }
+        sort($out);
+        return array_values(array_unique($out));
+    }
+
+    private static function tabValue(array $spec, string $field, array $rec): string
+    {
+        $v = (string) ($rec[$field] ?? '');
+        if ($field === 'STAGE' && $spec['name'] === 'WITHDRAW' && $v === 'WITHDRAWN') $v = 'WITHDRAW';
+        if (in_array($field, Config::DATE_FIELDS, true) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $v)) return $v;
+        if ($field === 'FOLLOW-UP COUNT' && preg_match('/^\d+$/', $v)) return $v;
+        return W::cellText($v);
+    }
+
+    private static function same(string $want, $have): bool
+    {
+        $w = trim(preg_replace("/^'/", '', $want));
+        $h = trim((string) ($have ?? ''));
+        if ($w === $h) return true;
+        // Numbers shown with separators (20,000.00 vs 20000)
+        $nw = str_replace([',', ' '], '', $w); $nh = str_replace([',', ' '], '', $h);
+        return is_numeric($nw) && is_numeric($nh) && (float) $nw == (float) $nh;
+    }
+
+    private function writeRow(array &$st, int $idx, array $rec, bool $isNew, ?array $allowBlank): bool
+    {
+        $spec = $st['spec'];
+        $row = $spec['first'] + $idx;
+        while (count($st['values']) <= $idx) $st['values'][] = array_fill(0, $spec['width'], '');
+        $cur = $st['values'][$idx];
+        $target = [];
+        foreach ($spec['fields'] as $c => $f) $target[$c] = self::tabValue($spec, $f, $rec);
+        $target[$spec['idCol']] = (string) $rec['APPLICANT ID'];
+        ksort($target);
+        $changes = [];
+        foreach ($target as $c => $v) {
+            $field = $spec['fields'][$c] ?? 'APPLICANT ID';
+            if ($v === '' && !($allowBlank[$field] ?? false)) continue;
+            if (!$isNew && self::same($v, $cur[$c - 1] ?? '')) continue;
+            if ($isNew && $v === '' ) continue;
+            if ($c === $spec['cutoffCol'] && $this->inMerge($st, $row)) continue;   // merged CUT OFF label stays
+            $changes[] = [$c, $v];
+        }
+        if (!$changes) return false;
+        if (!$this->dry) {
+            if ($isNew) $this->prepareNewRow($st, $row);
+            $i = 0;
+            $n = count($changes);
+            while ($i < $n) {
+                $j = $i;
+                while ($j + 1 < $n && $changes[$j + 1][0] === $changes[$j][0] + 1) $j++;
+                $run = array_slice($changes, $i, $j - $i + 1);
+                $this->sb->write($spec['name'], $row, $run[0][0], array_column($run, 1));
+                $i = $j + 1;
+            }
+        }
+        foreach ($changes as [$c, $v]) $st['values'][$idx][$c - 1] = preg_replace("/^'/", '', $v);
+        return true;
+    }
+
+    /** New rows below the old data get the formats, dropdowns and formulas of the first data row. */
+    private function prepareNewRow(array &$st, int $row): void
+    {
+        $spec = $st['spec'];
+        $this->sb->ensureRows($spec['name'], $row);
+        if ($row <= $st['lastLoaded'] || $row === $spec['first']) return;
+        $this->sb->copyRowFormat($spec['name'], $spec['first'], $row, $spec['width']);
+        foreach ($spec['formulaCols'] as $c) {
+            if (!empty($st['hasFormula'][$c])) $this->sb->copyFormula($spec['name'], $spec['first'], $c, $row);
+        }
+        $st['lastLoaded'] = $row;
+    }
+
+    private function newRowIndex(array &$st, array $rec): int
+    {
+        $spec = $st['spec'];
+        $skip = fn($c) => $c === $spec['cutoffCol'] || in_array($c, $spec['formulaCols'], true);
+        $blank = function ($v) use ($skip) {
+            foreach ($v as $i => $x) if (!$skip($i + 1) && !W::blank($x)) return false;
+            return true;
+        };
+        if ($spec['cutoffCol'] && $spec['remove'] === 'clear') {
+            $cut = W::norm($rec['CUT OFF'] ?? '');
+            if ($cut !== '') {
+                foreach ($this->merges($st) as [$top, $bottom]) {
+                    $li = $top - $spec['first'];
+                    $label = ($li >= 0 && $li < count($st['values'])) ? ($st['values'][$li][$spec['cutoffCol'] - 1] ?? '') : '';
+                    if (W::norm($label) !== $cut) continue;
+                    for ($r = max($top, $spec['first']); $r <= $bottom; $r++) {
+                        $i = $r - $spec['first'];
+                        if ($i >= count($st['values']) || $blank($st['values'][$i])) return $this->reserve($st, $i);
+                    }
+                }
+            }
+            $lastUsed = -1;
+            foreach ($st['values'] as $i => $v) if (!$blank($v)) $lastUsed = $i;
+            $row = $spec['first'] + $lastUsed + 1;
+            do {
+                $moved = false;
+                foreach ($this->merges($st) as [$t, $b]) if ($row >= $t && $row <= $b) { $row = $b + 1; $moved = true; }
+            } while ($moved);
+            return $this->reserve($st, $row - $spec['first']);
+        }
+        foreach ($st['values'] as $i => $v) if ($blank($v)) return $this->reserve($st, $i);
+        return $this->reserve($st, count($st['values']));
+    }
+
+    private function reserve(array &$st, int $idx): int
+    {
+        while (count($st['values']) <= $idx) $st['values'][] = array_fill(0, $st['spec']['width'], '');
+        $st['values'][$idx][$st['spec']['nameCol'] - 1] = "\0reserved";   // a second new person in this run gets another row
+        return $idx;
+    }
+
+    private function removeRow(array &$st, int $idx): void
+    {
+        $spec = $st['spec'];
+        $row = $spec['first'] + $idx;
+        $clear = function () use (&$st, $idx, $row, $spec, &$clear) {
+            if (!$this->dry) $this->sb->write($spec['name'], $row, 2, array_fill(0, $spec['width'] - 1, ''));
+            foreach ($st['values'][$idx] as $i => $v) if ($i > 0) $st['values'][$idx][$i] = '';
+        };
+        if ($spec['remove'] === 'clear') { $clear(); return; }
+        if (!$this->dry) {
+            try {
+                $this->sb->deleteRow($spec['name'], $row);
+            } catch (Throwable $e) {                 // e.g. the only row left in the tab
+                if (!$this->dry) $this->sb->write($spec['name'], $row, 1, array_fill(0, $spec['width'], ''));
+                $st['values'][$idx] = array_fill(0, $spec['width'], '');
+                return;
+            }
+            $st['lastLoaded']--;
+            $st['merges'] = null;
+        }
+        array_splice($st['values'], $idx, 1);
+    }
+
+    public static function summary(array $res): string
+    {
+        $parts = [];
+        if ($res['added']) $parts[] = 'added to ' . implode(' and ', $res['added']);
+        if ($res['removed']) $parts[] = 'removed from ' . implode(' and ', $res['removed']);
+        if ($res['updated'] && !$res['added'] && !$res['removed']) $parts[] = 'updated in ' . implode(', ', $res['updated']);
+        if ($res['duplicatesRemoved']) $parts[] = $res['duplicatesRemoved'] . ' duplicate row(s) removed';
+        return $parts ? 'Sheet tabs: ' . implode('; ', $parts) . '.' : '';
+    }
+
+    /** Tab rows whose ID belongs to nobody in APPLICANTS (left untouched). */
+    public function orphans(array $records): array
+    {
+        $known = [];
+        foreach ($records as $r) {
+            $known[$r['APPLICANT ID']] = true;
+            foreach (W::otherIds($r) as $x) $known[$x] = true;
+        }
+        $out = [];
+        foreach (self::specs() as $spec) {
+            $st = &$this->state($spec);
+            if ($st) {
+                foreach ($st['values'] as $i => $v) {
+                    $nm = (string) ($v[$spec['nameCol'] - 1] ?? '');
+                    if (trim($nm) === '' || str_starts_with($nm, "\0")) continue;
+                    $id = trim((string) ($v[$spec['idCol'] - 1] ?? ''));
+                    if ($id === '' || !isset($known[$id])) $out[] = $spec['name'] . ' row ' . ($spec['first'] + $i) . ': ' . $nm;
+                }
+            }
+            unset($st);
+        }
+        return $out;
+    }
+}

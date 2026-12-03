@@ -1,0 +1,463 @@
+<?php
+/**
+ * APPLICANTS (master list) and HISTORY (change log), plus the save, import and tidy-up actions.
+ * Same tab layout as the earlier Apps Script version, so both can work on the same sheet.
+ */
+final class Store
+{
+    public SheetBackend $sb;
+    private $lockHandle = null;
+
+    public function __construct(SheetBackend $sb) { $this->sb = $sb; }
+
+    // ===== Locking: one save at a time ======================================
+
+    public function lock(): void
+    {
+        $f = sys_get_temp_dir() . '/obt_' . md5(Config::spreadsheetId()) . '.lock';
+        $this->lockHandle = fopen($f, 'c');
+        $deadline = microtime(true) + 25;
+        while (!flock($this->lockHandle, LOCK_EX | LOCK_NB)) {
+            if (microtime(true) > $deadline) throw new RuntimeException('The sheet is busy. Please try again in a few seconds.');
+            usleep(200000);
+        }
+    }
+
+    public function unlock(): void
+    {
+        if ($this->lockHandle) { flock($this->lockHandle, LOCK_UN); fclose($this->lockHandle); $this->lockHandle = null; }
+    }
+
+    // ===== APPLICANTS =======================================================
+
+    public function hasMaster(): bool { return isset($this->sb->meta()[Config::MASTER]); }
+
+    /** ['headers'=>[], 'records'=>[], 'rowNumbers'=>[]] with every value a string; dates as YYYY-MM-DD. */
+    public function readAll(): array
+    {
+        $meta = $this->sb->meta();
+        if (!isset($meta[Config::MASTER])) throw new RuntimeException('The APPLICANTS tab does not exist yet. Open /setup.php to create it.');
+        $width = max(1, $meta[Config::MASTER]['cols']);
+        [$head, $rows] = $this->sb->read([[Config::MASTER, 1, 1, $width], [Config::MASTER, 2, null, $width]], 'FORMATTED_VALUE');
+        $headers = array_map(fn($h) => trim((string) $h), $head[0] ?? []);
+        while ($headers && end($headers) === '') array_pop($headers);
+        $hasDates = (bool) array_intersect($headers, Config::DATE_FIELDS);
+        $raw = $hasDates && $rows ? $this->sb->read([[Config::MASTER, 2, null, $width]], 'UNFORMATTED_VALUE')[0] : [];
+        $records = [];
+        $rowNumbers = [];
+        foreach ($rows as $i => $row) {
+            $rec = [];
+            foreach ($headers as $c => $h) {
+                if ($h === '') continue;
+                $rec[$h] = in_array($h, Config::DATE_FIELDS, true) ? W::dateIn($raw[$i][$c] ?? ($row[$c] ?? '')) : W::text($row[$c] ?? '');
+            }
+            if (($rec['APPLICANT ID'] ?? '') === '' && ($rec['FULL NAME'] ?? '') === '') continue;
+            $records[] = $rec;
+            $rowNumbers[] = $i + 2;
+        }
+        return ['headers' => $headers, 'records' => $records, 'rowNumbers' => $rowNumbers];
+    }
+
+    /** Writes a record. rowNumber null = new row after the last one. Columns the app does not know are kept. */
+    public function writeRecord(array $data, array $rec, ?int $rowNumber): int
+    {
+        $headers = $data['headers'];
+        if (!$rowNumber) {
+            $rowNumber = ($data['rowNumbers'] ? max($data['rowNumbers']) : 1) + 1;
+            $this->sb->ensureRows(Config::MASTER, $rowNumber);
+        }
+        // Dates are typed (so they become dates); everything else is stored as plain text.
+        $this->writeRecordNoFlush($headers, $rec, $rowNumber);
+        $this->sb->flush();
+        return $rowNumber;
+    }
+
+    public static function blankRecord(): array
+    {
+        return array_fill_keys(Config::columns(), '');
+    }
+
+    /** Sets REQUIREMENTS STATUS and MISSING REQUIREMENTS from the checklist. */
+    public static function computeRequirements(array &$rec, bool $keepImportedStatus = false): void
+    {
+        $missing = [];
+        $any = false;
+        foreach (Config::REQUIREMENTS as $q) {
+            $v = $rec[$q] ?? '';
+            if ($v !== '') $any = true;
+            if ($v !== 'COMPLETE' && $v !== 'N/A') $missing[] = $q;
+        }
+        if ($keepImportedStatus && !$any) { $rec['MISSING REQUIREMENTS'] = ''; return; }
+        $rec['REQUIREMENTS STATUS'] = $missing ? 'INCOMPLETE' : 'COMPLETE';
+        $rec['MISSING REQUIREMENTS'] = implode(', ', $missing);
+    }
+
+    private static function cleanPatch(array $patch): array
+    {
+        $out = [];
+        $editable = Config::editable();
+        foreach ($patch as $k => $v) {
+            if (!in_array($k, $editable, true)) continue;
+            $v = trim(is_scalar($v) ? (string) $v : '');
+            if (mb_strlen($v) > 2000) $v = mb_substr($v, 0, 2000);
+            if ($k === 'STAGE' && $v !== '' && !in_array($v, Config::STAGES, true)) throw new RuntimeException('Unknown stage: ' . $v);
+            if (in_array($k, Config::REQUIREMENTS, true) && $v !== '' && !in_array($v, Config::REQUIREMENT_VALUES, true)) throw new RuntimeException('Bad value for ' . $k);
+            if (in_array($k, Config::DATE_FIELDS, true) && $v !== '' && !preg_match('/^\d{4}-\d{2}-\d{2}$/', $v)) throw new RuntimeException('Bad date for ' . $k);
+            $out[$k] = $v;
+        }
+        return $out;
+    }
+
+    private static function findDuplicate(array $records, string $name, string $hiringDate): ?array
+    {
+        $key = W::nameKey($name, '');
+        foreach ($records as $r) {
+            if (W::nameKey($r['FULL NAME'] ?? '', '') !== $key) continue;
+            if ($hiringDate === '' || ($r['HIRING DATE'] ?? '') === '' || $r['HIRING DATE'] === $hiringDate) return $r;
+        }
+        return null;
+    }
+
+    /**
+     * Create (no id) or update (with id) an applicant. If someone else saved in between
+     * (UPDATED AT differs), nothing is written and the fresh record comes back as a conflict.
+     */
+    public function save(?string $id, array $patch, ?string $expectedUpdatedAt, string $actor): array
+    {
+        $this->lock();
+        try {
+            $data = $this->readAll();
+            $user = trim(substr(preg_replace("/[^\\w .,@'-]/u", '', $actor), 0, 60)) ?: 'Web app';
+            $now = new DateTimeImmutable('now');
+            $clean = self::cleanPatch($patch);
+            $rowNumber = null;
+            if ($id) {
+                $idx = array_search($id, array_column($data['records'], 'APPLICANT ID'), true);
+                if ($idx === false) throw new RuntimeException('Applicant not found. It may have been deleted from the sheet.');
+                $rec = $data['records'][$idx];
+                $rowNumber = $data['rowNumbers'][$idx];
+                if ($expectedUpdatedAt && ($rec['UPDATED AT'] ?? '') !== '' && $rec['UPDATED AT'] !== $expectedUpdatedAt) {
+                    return ['ok' => false, 'conflict' => true, 'record' => $rec,
+                        'message' => 'Someone else (' . ($rec['UPDATED BY'] ?: 'another user') . ') changed this applicant. Your screen has been refreshed; please redo your change.'];
+                }
+                $before = $rec;
+            } else {
+                if (($clean['FULL NAME'] ?? '') === '') throw new RuntimeException('Full name is required.');
+                $dup = self::findDuplicate($data['records'], $clean['FULL NAME'], $clean['HIRING DATE'] ?? '');
+                if ($dup && empty($patch['__allowDuplicate'])) {
+                    return ['ok' => false, 'duplicate' => true, 'record' => $dup,
+                        'message' => $dup['FULL NAME'] . ' already exists (stage: ' . ($dup['STAGE'] ?: 'none') . '). Open the existing record instead, or save again to add anyway.'];
+                }
+                $rec = self::blankRecord();
+                $rec['APPLICANT ID'] = W::uuid();
+                $rec['STAGE'] = Config::STAGES[0];
+                $rec['CREATED AT'] = W::iso($now);
+                $rec['DATE ENCODED'] = W::today();
+                foreach (Config::REQUIREMENTS as $q) $rec[$q] = 'PENDING';
+                $before = [];
+            }
+            foreach ($clean as $k => $v) $rec[$k] = $v;
+            if (in_array($rec['STAGE'], Config::EXIT_STAGES, true) && trim((string) ($rec['EXIT REASON'] ?? '')) === '') {
+                throw new RuntimeException('Please enter a reason for ' . $rec['STAGE'] . '.');
+            }
+            self::computeRequirements($rec);
+            $rec['UPDATED AT'] = W::iso($now);
+            $rec['UPDATED BY'] = $user;
+
+            $this->writeRecord($data, $rec, $rowNumber);
+            $this->logChanges($rec['APPLICANT ID'], $rec['FULL NAME'], $before, $rec, $user, $now, $id ? 'UPDATE' : 'CREATE');
+
+            // Put the person in the right sheet tabs (RECRUITMENT, ONBOARDING, ...).
+            $notice = '';
+            try {
+                $allow = [];
+                foreach ($clean as $k => $v) if ($v === '') $allow[$k] = true;
+                $res = (new Sync($this->sb))->project($rec, $allow);
+                $notice = Sync::summary($res);
+                if ($notice) $this->logNote($rec, $user, $now, $notice);
+            } catch (Throwable $e) {
+                $notice = 'Saved, but the sheet tabs could not be updated: ' . $e->getMessage() . ' (run "Tidy up tabs" on the setup page to fix).';
+                $this->logNote($rec, $user, $now, $notice);
+            }
+            return ['ok' => true, 'record' => $rec, 'notice' => $notice];
+        } finally {
+            $this->unlock();
+        }
+    }
+
+    // ===== HISTORY ==========================================================
+
+    private function histRow(DateTimeImmutable $when, string $user, string $id, string $name, string $action, string $field, string $change): array
+    {
+        return [W::localStamp($when), W::cellText($user), $id, W::cellText($name), $action, $field, W::cellText($change)];
+    }
+
+    public function logChanges(string $id, string $name, array $before, array $after, string $user, DateTimeImmutable $when, string $action): void
+    {
+        if (!isset($this->sb->meta()[Config::HISTORY])) return;
+        $rows = [];
+        if ($action === 'CREATE') {
+            $rows[] = $this->histRow($when, $user, $id, $name, 'CREATE', '', 'Added applicant (stage: ' . $after['STAGE'] . ')');
+        } else {
+            foreach (array_merge(Config::editable(), ['REQUIREMENTS STATUS']) as $k) {
+                $a = (string) ($before[$k] ?? '');
+                $b = (string) ($after[$k] ?? '');
+                if ($a !== $b) $rows[] = $this->histRow($when, $user, $id, $name, $k === 'STAGE' ? 'STAGE' : 'UPDATE', $k, ($a ?: '(blank)') . ' → ' . ($b ?: '(blank)'));
+            }
+        }
+        $this->sb->append(Config::HISTORY, $rows);
+    }
+
+    public function logNote(array $rec, string $user, DateTimeImmutable $when, string $text): void
+    {
+        if (!isset($this->sb->meta()[Config::HISTORY])) return;
+        $this->sb->append(Config::HISTORY, [$this->histRow($when, $user, $rec['APPLICANT ID'], $rec['FULL NAME'] ?? '', 'SYNC', '', $text)]);
+    }
+
+    /** All HISTORY rows, oldest first, as [whenIso, user, id, name, action, field, change]. */
+    private function historyRows(): array
+    {
+        if (!isset($this->sb->meta()[Config::HISTORY])) return [];
+        $rows = $this->sb->read([[Config::HISTORY, 2, null, 7]], 'UNFORMATTED_VALUE')[0];
+        $out = [];
+        foreach ($rows as $r) {
+            $w = $r[0];
+            if (is_int($w) || is_float($w)) $when = W::iso(W::serialToDate((float) $w));
+            else { $t = strtotime((string) $w); $when = $t ? W::iso(new DateTimeImmutable('@' . $t)) : (string) $w; }
+            $out[] = [$when, W::text($r[1]), W::text($r[2]), W::text($r[3]), W::text($r[4]), W::text($r[5]), W::text($r[6])];
+        }
+        return $out;
+    }
+
+    public function history(string $id): array
+    {
+        $items = [];
+        foreach (array_reverse($this->historyRows()) as $r) {
+            if ($r[2] !== $id) continue;
+            $items[] = ['when' => $r[0], 'user' => $r[1], 'action' => $r[4], 'field' => $r[5], 'change' => $r[6]];
+            if (count($items) >= 200) break;
+        }
+        return $items;
+    }
+
+    public function recentActivity(int $limit = 25): array
+    {
+        $out = [];
+        $seen = [];
+        foreach (array_slice(array_reverse($this->historyRows()), 0, 300) as $r) {
+            if (count($out) >= $limit) break;
+            if ($r[4] === 'IMPORT' || $r[2] === '') continue;
+            $key = $r[2] . '|' . $r[0] . '|' . $r[4];
+            if (isset($seen[$key]) && $r[4] !== 'STAGE') continue;
+            $seen[$key] = true;
+            $out[] = ['when' => $r[0], 'user' => $r[1], 'id' => $r[2], 'name' => $r[3], 'action' => $r[4], 'field' => $r[5], 'change' => $r[6]];
+        }
+        return $out;
+    }
+
+    // ===== Setup, import and tidy-up ========================================
+
+    /** Creates APPLICANTS and HISTORY if missing, and adds missing columns. Never deletes anything. */
+    public function setup(): string
+    {
+        $meta = $this->sb->meta();
+        $cols = Config::columns();
+        $done = [];
+        if (!isset($meta[Config::MASTER])) {
+            $text = []; $dates = [];
+            foreach ($cols as $i => $c) { if (in_array($c, Config::DATE_FIELDS, true)) $dates[] = $i + 1; else $text[] = $i + 1; }
+            $this->sb->addSheet(Config::MASTER, $cols, $text, $dates);
+            $done[] = 'created APPLICANTS';
+        } else {
+            $head = $this->sb->read([[Config::MASTER, 1, 1, max(1, $meta[Config::MASTER]['cols'])]], 'FORMATTED_VALUE')[0][0] ?? [];
+            $headers = array_map(fn($h) => trim((string) $h), $head);
+            while ($headers && end($headers) === '') array_pop($headers);
+            $missing = array_values(array_diff($cols, $headers));
+            if ($missing) {
+                $this->sb->ensureRows(Config::MASTER, 2);
+                $this->sb->ensureCols(Config::MASTER, count($headers) + count($missing));
+                $this->sb->write(Config::MASTER, 1, count($headers) + 1, $missing, true);
+                $this->sb->flush();
+                $done[] = 'added ' . count($missing) . ' column(s) to APPLICANTS';
+            }
+        }
+        if (!isset($this->sb->meta(true)[Config::HISTORY])) {
+            $this->sb->addSheet(Config::HISTORY, Config::HISTORY_HEADERS, [2, 3, 4, 5, 6, 7], []);
+            $done[] = 'created HISTORY';
+        }
+        $this->sb->meta(true);
+        return $done ? ucfirst(implode(', ', $done)) . '.' : 'APPLICANTS and HISTORY are ready.';
+    }
+
+    /**
+     * Copies everyone from the tabs into APPLICANTS, one row per person (the tabs are only read).
+     * People already in APPLICANTS (same ID, or same name + hiring date) are skipped. Safe to run again.
+     * preview=true: counts only, writes nothing.
+     */
+    public function import(bool $preview): array
+    {
+        if (!$preview) $this->setup();
+        $existing = $this->hasMaster() ? $this->readAll() : ['headers' => Config::columns(), 'records' => [], 'rowNumbers' => []];
+        $seenIds = []; $seenNames = [];
+        foreach ($existing['records'] as $r) {
+            if ($r['APPLICANT ID'] ?? '') $seenIds[$r['APPLICANT ID']] = true;
+            foreach (W::otherIds($r) as $x) $seenIds[$x] = true;
+            $seenNames[W::nameKey($r['FULL NAME'] ?? '', $r['HIRING DATE'] ?? '')] = true;
+        }
+        $stats = ['read' => 0, 'merged' => 0, 'alreadyThere' => 0, 'added' => 0];
+        $byKey = []; $order = [];
+        $reader = new Sync($this->sb, true);
+        $ranks = ['RECRUITMENT' => 1, 'ONBOARDING' => 2, 'COMPLETE REQUIREMENTS' => 3, 'DIRECT EMPLOYEES 2026' => 4, 'WITHDRAW' => 5];
+        $specs = [];
+        foreach (Sync::specs() as $s) $specs[$s['name']] = $s;
+        foreach ($ranks as $name => $rank) {
+            if (!isset($specs[$name])) continue;
+            $values = $reader->tabValues($name) ?? [];
+            foreach ($values as $row) {
+                $r = self::mapRow($specs[$name], $row);
+                if (($r['FULL NAME'] ?? '') === '') continue;
+                $stats['read']++;
+                if ($name === 'DIRECT EMPLOYEES 2026') $r['STAGE'] = 'DEPLOYED';
+                $r['__rank'] = $rank;
+                $r['IMPORTED FROM'] = $name;
+                if ((($r['APPLICANT ID'] ?? '') !== '' && isset($seenIds[$r['APPLICANT ID']])) || isset($seenNames[W::nameKey($r['FULL NAME'], $r['HIRING DATE'] ?? '')])) {
+                    $stats['alreadyThere']++;
+                    continue;
+                }
+                $nameKey = 'N:' . W::nameKey($r['FULL NAME'], $r['HIRING DATE'] ?? '');
+                $idKey = ($r['APPLICANT ID'] ?? '') !== '' ? 'I:' . $r['APPLICANT ID'] : '';
+                $t = ($idKey && isset($byKey[$idKey])) ? $byKey[$idKey] : ($byKey[$nameKey] ?? null);
+                if ($t !== null) {
+                    $target = &$order[$t];
+                    if (($r['APPLICANT ID'] ?? '') !== '' && ($target['APPLICANT ID'] ?? '') !== '' && $r['APPLICANT ID'] !== $target['APPLICANT ID']) {
+                        $others = W::otherIds($target);
+                        if (!in_array($r['APPLICANT ID'], $others, true)) $others[] = $r['APPLICANT ID'];
+                        $target['OTHER IDS'] = implode(',', $others);
+                    }
+                    self::mergeInto($target, $r);
+                    unset($target);
+                    $stats['merged']++;
+                } else {
+                    $order[] = $r;
+                    $t = count($order) - 1;
+                }
+                if ($idKey) $byKey[$idKey] = $t;
+                $byKey[$nameKey] = $t;
+            }
+        }
+        $now = new DateTimeImmutable('now');
+        $recs = [];
+        foreach ($order as $r) {
+            $rec = self::blankRecord();
+            foreach ($rec as $k => $_) if (isset($r[$k])) $rec[$k] = $r[$k];
+            if ($rec['APPLICANT ID'] === '') $rec['APPLICANT ID'] = W::uuid();
+            $st = $rec['STAGE'] !== '' ? W::normalizeStage($rec['STAGE']) : '';
+            $rec['STAGE'] = in_array($st, Config::STAGES, true) ? $st : ($st ?: Config::STAGES[0]);
+            self::computeRequirements($rec, true);
+            $rec['CREATED AT'] = W::iso($now);
+            $rec['UPDATED AT'] = W::iso($now);
+            $rec['UPDATED BY'] = 'import';
+            $recs[] = $rec;
+        }
+        $stats['added'] = count($recs);
+        if (!$preview && $recs) {
+            $data = $this->readAll();
+            $next = ($data['rowNumbers'] ? max($data['rowNumbers']) : 1) + 1;
+            $this->sb->ensureRows(Config::MASTER, $next + count($recs));
+            foreach ($recs as $i => $rec) $this->writeRecordNoFlush($data['headers'], $rec, $next + $i);
+            $this->sb->flush();
+            $hist = array_map(fn($rec) => $this->histRow($now, 'import', $rec['APPLICANT ID'], $rec['FULL NAME'], 'IMPORT', '', 'Imported from ' . $rec['IMPORTED FROM']), $recs);
+            foreach (array_chunk($hist, 500) as $chunk) $this->sb->append(Config::HISTORY, $chunk);
+        }
+        $msg = 'Rows read from the tabs: ' . $stats['read'] . '. Merged duplicates: ' . $stats['merged'] .
+            '. Already in APPLICANTS: ' . $stats['alreadyThere'] . '. ' . ($preview ? 'Would add: ' : 'New applicants added: ') . $stats['added'] . '.';
+        return ['ok' => true, 'message' => $msg, 'stats' => $stats];
+    }
+
+    private function writeRecordNoFlush(array $headers, array $rec, int $row): void
+    {
+        $runs = [];
+        foreach ($headers as $c => $h) {
+            if ($h === '' || !array_key_exists($h, $rec)) continue;
+            $isDate = in_array($h, Config::DATE_FIELDS, true) && preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) $rec[$h]);
+            $last = count($runs) - 1;
+            if ($last >= 0 && $runs[$last]['end'] === $c - 1 && $runs[$last]['date'] === (bool) $isDate) {
+                $runs[$last]['vals'][] = (string) $rec[$h]; $runs[$last]['end'] = $c;
+            } else {
+                $runs[] = ['start' => $c, 'end' => $c, 'date' => (bool) $isDate, 'vals' => [(string) $rec[$h]]];
+            }
+        }
+        foreach ($runs as $r) $this->sb->write(Config::MASTER, $row, $r['start'] + 1, $r['vals'], !$r['date']);
+    }
+
+    /** One tab row -> APPLICANTS fields. */
+    public static function mapRow(array $spec, array $v): array
+    {
+        $g = fn($c) => W::text($v[$c - 1] ?? '');
+        $r = [];
+        foreach ($spec['fields'] as $c => $f) $r[$f] = $g($c);
+        $r['APPLICANT ID'] = $g($spec['idCol']);
+        if ($spec['map'] === 'withdraw') {
+            $status = strtoupper($g(7));
+            $r['STAGE'] = str_contains($status, 'RESIGN') ? 'RESIGNED' : (str_contains($status, 'CANCEL') ? 'CANCELLED' : 'WITHDRAWN');
+            $r['EXIT REASON'] = $g(15) ?: 'Imported from WITHDRAW tab';
+            $r['NOTES'] = 'Status before exit: ' . ($status ?: 'n/a') . '. Approvals (old columns L/M): ' . ($g(12) ?: '-') . ' / ' . ($g(13) ?: '-');
+            return $r;
+        }
+        $r['STAGE'] = W::normalizeStage($r['STAGE'] ?? '');
+        if ($spec['map'] === 'onboarding') {
+            foreach (Config::REQUIREMENTS as $q) $r[$q] = strtoupper($r[$q] ?? '');
+            $missing = $r['MISSING REQUIREMENTS'] ?? '';
+            unset($r['MISSING REQUIREMENTS']);
+            if (strlen($missing) > 2) $r['NOTES'] = 'Missing (old sheet): ' . $missing;
+        }
+        return $r;
+    }
+
+    private static function mergeInto(array &$target, array $r): void
+    {
+        foreach ($r as $k => $val) {
+            if (in_array($k, ['__rank', 'STAGE', 'IMPORTED FROM', 'OTHER IDS', 'APPLICANT ID'], true)) continue;
+            if ($val === '' || $val === null) continue;
+            if (in_array($k, Config::REQUIREMENTS, true)) {
+                if (($target[$k] ?? '') !== 'COMPLETE') $target[$k] = $val;
+            } elseif ($k === 'NOTES' && ($target[$k] ?? '') !== '' && $target[$k] !== $val) {
+                $target[$k] .= ' | ' . $val;
+            } elseif (($target[$k] ?? '') === '' || $r['__rank'] >= $target['__rank']) {
+                $target[$k] = $val;
+            }
+        }
+        if ($r['__rank'] >= $target['__rank'] && ($r['STAGE'] ?? '') !== '') {
+            $target['STAGE'] = $r['STAGE'];
+            $target['__rank'] = $r['__rank'];
+        }
+        if (!str_contains((string) $target['IMPORTED FROM'], $r['IMPORTED FROM'])) $target['IMPORTED FROM'] .= ', ' . $r['IMPORTED FROM'];
+    }
+
+    /**
+     * Makes the tabs match APPLICANTS for records [offset, offset+limit).
+     * preview=true goes through everyone and changes nothing.
+     */
+    public function tidy(bool $preview, int $offset = 0, int $limit = 1000000): array
+    {
+        $this->lock();
+        try {
+            $data = $this->readAll();
+            $sync = new Sync($this->sb, $preview);
+            $per = [];
+            foreach (Sync::specs() as $s) $per[$s['name']] = ['added' => 0, 'updated' => 0, 'removed' => 0];
+            $dup = 0;
+            $slice = array_slice($data['records'], $offset, $limit);
+            foreach ($slice as $rec) {
+                $res = $sync->project($rec, null);
+                foreach (['added', 'updated', 'removed'] as $k) foreach ($res[$k] as $t) $per[$t][$k]++;
+                $dup += $res['duplicatesRemoved'];
+            }
+            $orphans = $preview ? $sync->orphans($data['records']) : [];
+            return ['ok' => true, 'total' => count($data['records']), 'done' => $offset + count($slice),
+                'perTab' => $per, 'duplicates' => $dup, 'orphans' => array_slice($orphans, 0, 20), 'orphanCount' => count($orphans)];
+        } finally {
+            $this->unlock();
+        }
+    }
+}
