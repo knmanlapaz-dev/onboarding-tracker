@@ -116,10 +116,17 @@ final class GoogleSheets implements SheetBackend
         }
     }
 
-    private function batchUpdate(array $requests): void
+    private function batchUpdate(array $requests, bool $tolerant = false): void
     {
         if (!$requests) return;
-        $this->http('POST', $this->api . $this->id . ':batchUpdate', ['requests' => $requests]);
+        if (!$tolerant) { $this->http('POST', $this->api . $this->id . ':batchUpdate', ['requests' => $requests]); return; }
+        try {
+            $this->http('POST', $this->api . $this->id . ':batchUpdate', ['requests' => $requests]);
+        } catch (RuntimeException $e) {
+            if (stripos($e->getMessage(), 'protected') === false) throw $e;
+            // Formatting/merging a protected area: skip it (values are still written where allowed) and report it.
+            $this->skipped[] = 'formatting in a protected range (' . (array_key_first($requests[0]) ?? 'change') . ')';
+        }
     }
 
     public function meta(bool $refresh = false): array
@@ -240,6 +247,22 @@ final class GoogleSheets implements SheetBackend
         $this->meta = null;
     }
 
+    public function deleteRows(string $title, array $rows): void
+    {
+        if (!$rows) return;
+        $this->flush();
+        $sid = $this->sheetId($title);
+        rsort($rows);
+        $req = []; $runs = [];
+        foreach ($rows as $r) {                        // bottom-up, joining neighbours into one range
+            $k = count($runs) - 1;
+            if ($k >= 0 && $runs[$k][0] === $r + 1) $runs[$k][0] = $r; else $runs[] = [$r, $r];
+        }
+        foreach ($runs as [$t, $b]) $req[] = ['deleteDimension' => ['range' => ['sheetId' => $sid, 'dimension' => 'ROWS', 'startIndex' => $t - 1, 'endIndex' => $b]]];
+        foreach (array_chunk($req, 300) as $chunk) $this->batchUpdate($chunk);
+        $this->meta = null;
+    }
+
     public function ensureRows(string $title, int $rows): void
     {
         $m = $this->meta();
@@ -269,7 +292,83 @@ final class GoogleSheets implements SheetBackend
         $this->batchUpdate([
             ['copyPaste' => ['source' => $src, 'destination' => $dst, 'pasteType' => 'PASTE_FORMAT']],
             ['copyPaste' => ['source' => $src, 'destination' => $dst, 'pasteType' => 'PASTE_DATA_VALIDATION']],
-        ]);
+            // Normal height, and no wrapping in the (narrow, often hidden) Applicant ID column, so the row is not tall.
+            ['updateDimensionProperties' => ['range' => ['sheetId' => $sid, 'dimension' => 'ROWS', 'startIndex' => $to - 1, 'endIndex' => $to],
+                'properties' => ['pixelSize' => 21], 'fields' => 'pixelSize']],
+        ], true);
+    }
+
+    public function sortRows(string $title, int $first, int $last, int $c1, int $c2, int $cutCol, array $byCols, array $dateCols): void
+    {
+        $this->flush();
+        $sid = $this->sheetId($title);
+        $req = [['unmergeCells' => ['range' => ['sheetId' => $sid, 'startRowIndex' => $first - 1, 'endRowIndex' => $last,
+            'startColumnIndex' => $cutCol - 1, 'endColumnIndex' => $cutCol]]]];
+        foreach ($dateCols as $c) $req[] = ['repeatCell' => ['range' => ['sheetId' => $sid, 'startRowIndex' => $first - 1, 'endRowIndex' => $last,
+            'startColumnIndex' => $c - 1, 'endColumnIndex' => $c],
+            'cell' => ['userEnteredFormat' => ['numberFormat' => ['type' => 'DATE', 'pattern' => 'd-mmm-yyyy']]], 'fields' => 'userEnteredFormat.numberFormat']];
+        $req[] = ['sortRange' => ['range' => ['sheetId' => $sid, 'startRowIndex' => $first - 1, 'endRowIndex' => $last,
+            'startColumnIndex' => $c1 - 1, 'endColumnIndex' => $c2],
+            'sortSpecs' => array_map(fn($c) => ['dimensionIndex' => $c - 1, 'sortOrder' => 'ASCENDING'], $byCols)]];
+        $this->batchUpdate($req);
+        $this->meta = null;
+    }
+
+    public function cutOffColumnRebuild(string $title, int $col, int $first, int $last, array $groups, ?int $sourceRow): void
+    {
+        $this->flush();
+        $sid = $this->sheetId($title);
+        $rng = fn($t, $b) => ['sheetId' => $sid, 'startRowIndex' => $t - 1, 'endRowIndex' => $b, 'startColumnIndex' => $col - 1, 'endColumnIndex' => $col];
+        $req = [['unmergeCells' => ['range' => $rng($first, $last)]]];
+        if ($sourceRow) $req[] = ['copyPaste' => ['source' => $rng($sourceRow, $sourceRow), 'destination' => $rng($first, $last), 'pasteType' => 'PASTE_FORMAT']];
+        foreach ($groups as [$t, $b]) {
+            if ($b > $t) $req[] = ['mergeCells' => ['range' => $rng($t, $b), 'mergeType' => 'MERGE_ALL']];
+        }
+        $req[] = ['updateDimensionProperties' => ['range' => ['sheetId' => $sid, 'dimension' => 'ROWS', 'startIndex' => $first - 1, 'endIndex' => $last],
+            'properties' => ['pixelSize' => 21], 'fields' => 'pixelSize']];
+        $this->batchUpdate($req);
+        $this->meta = null;
+    }
+
+    public function normalizeRowHeights(string $title, int $first, int $last, int $max = 30): int
+    {
+        if ($last < $first) return 0;
+        $this->flush();
+        $res = $this->http('GET', $this->api . $this->id . '?ranges=' . rawurlencode(self::a1($title, $first, 1, $last, 1)) .
+            '&fields=' . rawurlencode('sheets(data(startRow,rowMetadata(pixelSize,hiddenByUser)))'));
+        $data = $res['sheets'][0]['data'][0] ?? [];
+        $start = ($data['startRow'] ?? ($first - 1)) + 1;
+        $tall = [];
+        foreach ($data['rowMetadata'] ?? [] as $i => $m) {
+            if (!empty($m['hiddenByUser'])) continue;
+            if (($m['pixelSize'] ?? 21) > $max) $tall[] = $start + $i;
+        }
+        if (!$tall) return 0;
+        $sid = $this->sheetId($title);
+        $req = []; $runs = [];
+        foreach ($tall as $r) { $k = count($runs) - 1; if ($k >= 0 && $runs[$k][1] === $r - 1) $runs[$k][1] = $r; else $runs[] = [$r, $r]; }
+        foreach ($runs as [$t, $b]) $req[] = ['updateDimensionProperties' => ['range' => ['sheetId' => $sid, 'dimension' => 'ROWS', 'startIndex' => $t - 1, 'endIndex' => $b],
+            'properties' => ['pixelSize' => 21], 'fields' => 'pixelSize']];
+        foreach (array_chunk($req, 300) as $chunk) $this->batchUpdate($chunk, true);
+        return count($tall);
+    }
+
+    public function cutOffLayout(string $title, int $col, array $unmerge, array $merge, array $heightRows, array $flat): void
+    {
+        $this->flush();
+        $sid = $this->sheetId($title);
+        $rng = fn($t, $b) => ['sheetId' => $sid, 'startRowIndex' => $t - 1, 'endRowIndex' => $b, 'startColumnIndex' => $col - 1, 'endColumnIndex' => $col];
+        $req = [];
+        foreach ($unmerge as [$t, $b]) $req[] = ['unmergeCells' => ['range' => $rng($t, $b)]];
+        foreach ($merge as [$t, $b]) if ($b > $t) $req[] = ['mergeCells' => ['range' => $rng($t, $b), 'mergeType' => 'MERGE_ALL']];
+        foreach ($flat as [$t, $b]) $req[] = ['repeatCell' => ['range' => $rng($t, $b),
+            'cell' => ['userEnteredFormat' => ['textRotation' => ['angle' => 0], 'wrapStrategy' => 'WRAP', 'verticalAlignment' => 'MIDDLE', 'horizontalAlignment' => 'CENTER']],
+            'fields' => 'userEnteredFormat(textRotation,wrapStrategy,verticalAlignment,horizontalAlignment)']];
+        foreach ($heightRows as [$t, $b]) $req[] = ['updateDimensionProperties' => [
+            'range' => ['sheetId' => $sid, 'dimension' => 'ROWS', 'startIndex' => $t - 1, 'endIndex' => $b],
+            'properties' => ['pixelSize' => 21], 'fields' => 'pixelSize']];
+        foreach (array_chunk($req, 200) as $chunk) $this->batchUpdate($chunk, true);
+        $this->meta = null;
     }
 
     public function copyFormula(string $title, int $fromRow, int $col, int $toRow): void
@@ -279,7 +378,7 @@ final class GoogleSheets implements SheetBackend
         $this->batchUpdate([['copyPaste' => [
             'source' => ['sheetId' => $sid, 'startRowIndex' => $fromRow - 1, 'endRowIndex' => $fromRow, 'startColumnIndex' => $col - 1, 'endColumnIndex' => $col],
             'destination' => ['sheetId' => $sid, 'startRowIndex' => $toRow - 1, 'endRowIndex' => $toRow, 'startColumnIndex' => $col - 1, 'endColumnIndex' => $col],
-            'pasteType' => 'PASTE_FORMULA']]]);
+            'pasteType' => 'PASTE_FORMULA']]], true);
     }
 
     public function addSheet(string $title, array $headers, array $textCols = [], array $dateCols = []): void
