@@ -253,14 +253,17 @@ final class Sync
         return W::cellText($v);
     }
 
-    private static function same(string $want, $have): bool
+    public static function same(string $want, $have): bool
     {
         $w = trim(preg_replace("/^'/", '', $want));
         $h = trim((string) ($have ?? ''));
         if ($w === $h) return true;
-        // Numbers shown with separators (20,000.00 vs 20000)
-        $nw = str_replace([',', ' '], '', $w); $nh = str_replace([',', ' '], '', $h);
-        return is_numeric($nw) && is_numeric($nh) && (float) $nw == (float) $nh;
+        if (strcasecmp($w, $h) === 0) return true;
+        // Numbers shown with separators or a currency (Php 20,000.00 vs 20000), phone numbers that lost a leading 0
+        $clean = fn($x) => preg_replace('/^(php|₱|p)\.?/i', '', str_replace([',', ' '], '', $x));
+        $nw = $clean($w); $nh = $clean($h);
+        if (is_numeric($nw) && is_numeric($nh) && (float) $nw == (float) $nh) return true;
+        return false;
     }
 
     private function writeRow(array &$st, int $idx, array $rec, bool $isNew, ?array $allowBlank): bool

@@ -143,9 +143,11 @@ function render() {
   $('navCountDeployed').textContent = RECORDS.filter(function (r) { return r.STAGE === 'DEPLOYED'; }).length;
   $('navCountExit').textContent = RECORDS.filter(isExit).length;
   $('navCountExtract').textContent = RECORDS.filter(function (r) { return r.STAGE === 'DEPLOYED'; }).length;
+  $('navCountMissing').textContent = mRows('').length || '';
   if (VIEW === 'dashboard') renderDashboard();
   else if (VIEW === 'pipeline') renderPipeline();
   else if (VIEW === 'extract') renderExtract();
+  else if (VIEW === 'missing') renderMissing();
   else renderApplicants();
 }
 
@@ -696,4 +698,68 @@ function xPrint() {
     '<table><thead><tr>' + head + '</tr></thead><tbody>' + body + '</tbody></table></body></html>');
   w.document.close();
   setTimeout(function () { w.focus(); w.print(); }, 300);
+}
+
+// ---------- missing info ----------
+var MFIELDS = ['HIRING DATE', 'CUT OFF', 'POSITION', 'DEPARTMENT', 'EMPLOYMENT STATUS', 'BASIC SALARY', 'CONTACT NO.', 'EMAIL ADDRESS', 'DATE ENCODED', 'ENCODED BY', 'ASSIGNED TO'];
+var MF = {scope: 'OPEN', field: ''};
+function mBlank(v) { v = String(v == null ? '' : v).trim(); return !v || /^(-+|—|none|tbd|tba|\?+)$/i.test(v); }
+function mMissing(r) { return MFIELDS.filter(function (f) { return mBlank(r[f]); }); }
+function mScope(r, scope) {
+  if (scope === 'ACTIVE') return isActive(r);
+  if (scope === 'DEPLOYED') return r.STAGE === 'DEPLOYED';
+  if (scope === 'ALL') return true;
+  return !isExit(r);   // OPEN = in progress + deployed
+}
+function mRows(field, scope) {
+  var q = VIEW === 'missing' ? ($('q').value || '').toLowerCase() : '';
+  scope = scope || (VIEW === 'missing' ? MF.scope : 'OPEN');
+  return RECORDS.filter(function (r) {
+    if (!mScope(r, scope)) return false;
+    var m = mMissing(r);
+    if (!m.length || (field && m.indexOf(field) === -1)) return false;
+    if (q && [r['FULL NAME'], r.POSITION, r.DEPARTMENT, r.STAGE].join(' ').toLowerCase().indexOf(q) === -1) return false;
+    return true;
+  }).sort(function (a, b) { return mMissing(b).length - mMissing(a).length || String(a['FULL NAME']).localeCompare(String(b['FULL NAME'])); });
+}
+function renderMissing() {
+  $('pageTitle').textContent = 'Missing info';
+  $('pageSub').textContent = 'People with blank fields. Click a person to fill them in; the Google Sheet updates when you save.';
+  var all = mRows('');
+  var counts = MFIELDS.map(function (f) { return all.filter(function (r) { return mMissing(r).indexOf(f) !== -1; }).length; });
+  var list = MF.field ? all.filter(function (r) { return mMissing(r).indexOf(MF.field) !== -1; }) : all;
+  var scopes = [['OPEN', 'In progress + deployed'], ['ACTIVE', 'In progress'], ['DEPLOYED', 'Deployed'], ['ALL', 'Everyone (incl. withdrawn)']];
+  var tiles = MFIELDS.map(function (f, i) {
+    return '<button class="mtile' + (MF.field === f ? ' on' : '') + (counts[i] ? '' : ' zero') + '" onclick="MF.field=MF.field===\'' + jsq(f) + '\'?\'\':\'' + jsq(f) + '\';render()"><b>' + counts[i] + '</b><span>' + esc(pretty(f)) + '</span></button>';
+  }).join('');
+  var rows = list.slice(0, 500).map(function (r) {
+    var m = mMissing(r);
+    return '<tr onclick="openRec(\'' + jsq(r['APPLICANT ID']) + '\')"><td><div class="who-cell">' + avatar(r['FULL NAME']) + '<div><div class="nm">' + esc(displayName(r['FULL NAME']) || '(no name)') + '</div><div class="meta">' + esc(r.POSITION || '—') + '</div></div></div></td>' +
+      '<td>' + stageChip(r.STAGE) + '</td><td>' + (r['HIRING DATE'] ? fmtD(r['HIRING DATE']) : '<span class="miss">—</span>') + '</td>' +
+      '<td>' + m.map(function (f) { return '<span class="mchip' + (f === MF.field ? ' hl' : '') + '">' + esc(pretty(f)) + '</span>'; }).join(' ') + '</td><td class="num">' + m.length + '</td></tr>';
+  }).join('');
+  $('content').innerHTML =
+    '<div class="mtiles">' + tiles + '</div>' +
+    '<div class="card"><div class="filters">' +
+    '<select onchange="MF.scope=this.value;render()">' + scopes.map(function (s) { return '<option value="' + s[0] + '"' + (s[0] === MF.scope ? ' selected' : '') + '>' + s[1] + '</option>'; }).join('') + '</select>' +
+    (MF.field ? '<button class="btn sm ghost" onclick="MF.field=\'\';render()">Show all fields</button>' : '') +
+    '<span class="count">' + list.length + ' ' + (list.length === 1 ? 'person' : 'people') + (MF.field ? ' missing ' + esc(pretty(MF.field)) : ' with missing info') + '</span>' +
+    '<button class="btn sm primary" onclick="mExcel()" ' + (list.length ? '' : 'disabled') + '>⬇ Download Excel</button></div>' +
+    (MF.field === 'CUT OFF' || (!MF.field && counts[1]) ? '<div class="mnote">Cut off is filled in automatically from the hiring date, so entering the hiring date fixes both.</div>' : '') +
+    (list.length ? '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Name</th><th>Stage</th><th>Hiring date</th><th>Missing</th><th class="num">#</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+      (list.length > 500 ? '<div class="empty-note">Showing the first 500. Use the filters or search to narrow it down.</div>' : '')
+      : '<div class="empty-note" style="padding:48px">Nothing missing here. 🎉</div>') +
+    '</div>';
+}
+function mExcel() {
+  loadScript('assets/vendor/xlsx.full.min.js', function () {
+    var list = MF.field ? mRows(MF.field) : mRows('');
+    var aoa = [['APPLICANT ID', 'FULL NAME', 'STAGE', 'POSITION', 'DEPARTMENT', 'HIRING DATE', 'MISSING FIELDS', 'HOW MANY']];
+    list.forEach(function (r) { var m = mMissing(r); aoa.push([r['APPLICANT ID'], r['FULL NAME'], r.STAGE, r.POSITION, r.DEPARTMENT, r['HIRING DATE'], m.join(', '), m.length]); });
+    var ws = XLSX.utils.aoa_to_sheet(aoa);
+    ws['!cols'] = [{wch: 38}, {wch: 32}, {wch: 18}, {wch: 22}, {wch: 22}, {wch: 12}, {wch: 60}, {wch: 9}];
+    var wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, 'MISSING INFO');
+    XLSX.writeFile(wb, 'Missing info' + (MF.field ? ' - ' + pretty(MF.field) : '') + '.xlsx');
+    toast('Excel file downloaded');
+  });
 }

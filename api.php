@@ -3,12 +3,24 @@
 require __DIR__ . '/../src/bootstrap.php';
 
 $fn = $_GET['fn'] ?? '';
+
+/** Picks up rows typed into the RECRUITMENT tab; never stops the page from loading. */
+function pull_safely(Store $store): ?array
+{
+    try {
+        return $store->pullRecruitment(isset($_GET['now']) ? 0 : 20);
+    } catch (Throwable $e) {
+        error_log('[onboarding pull] ' . $e->getMessage());
+        return ['error' => $e->getMessage()];
+    }
+}
 try {
     $store = new Store(app_backend());
     if ($_SERVER['REQUEST_METHOD'] === 'POST') same_origin_or_die();
     switch ($fn) {
         case 'bootstrap':
             $has = $store->hasMaster();
+            $pull = $has ? pull_safely($store) : null;
             json_out([
                 'ok' => true,
                 'demo' => app_demo(),
@@ -23,7 +35,8 @@ try {
                 'records' => $has ? $store->readAll()['records'] : [],
             ]);
         case 'list':
-            json_out(['ok' => true, 'records' => $store->readAll()['records'], 'activity' => $store->recentActivity(25)]);
+            $pull = pull_safely($store);
+            json_out(['ok' => true, 'pull' => $pull, 'records' => $store->readAll()['records'], 'activity' => $store->recentActivity(25)]);
         case 'extractColumns':
             // Column titles exactly as in the DIRECT EMPLOYEES 2026 tab, with the APPLICANTS field each one shows.
             $spec = null;
