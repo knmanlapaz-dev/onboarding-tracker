@@ -52,6 +52,15 @@ interface SheetBackend
      * Cut-off column layout: unmerges $unmerge ([top,bottom] row ranges in column $col), merges each $merge range,
      * and gives rows $heightRows ([top,bottom]) a normal height. $flat ranges get horizontal, wrapped text.
      */
+    /**
+     * Unmerges column $cutCol over the rows, then sorts rows $first..$last, columns $c1..$c2, by $byCols (ascending;
+     * blanks last). Cells in $dateCols get a date format first.
+     */
+    public function sortRows(string $title, int $first, int $last, int $c1, int $c2, int $cutCol, array $byCols, array $dateCols): void;
+
+    /** Column $col rows $first..$last: one merged cell per group, label format copied from row $sourceRow, normal heights. */
+    public function cutOffColumnRebuild(string $title, int $col, int $first, int $last, array $groups, ?int $sourceRow): void;
+
     /** Rows between $first and $last taller than $max pixels get a normal height. Returns how many. */
     public function normalizeRowHeights(string $title, int $first, int $last, int $max = 30): int;
 

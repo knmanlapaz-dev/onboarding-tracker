@@ -15,6 +15,8 @@ final class Sync
 {
     private SheetBackend $sb;
     public bool $dry;
+    /** Move rows that sit under the wrong cut-off label (off: the arrange step sorts the tab instead). */
+    public bool $regroup = false;
     private array $tabs = [];
 
     public function __construct(SheetBackend $sb, bool $dry = false)
@@ -190,6 +192,121 @@ final class Sync
     {
         if (!array_key_exists($spec['name'], $this->tabs)) $this->loadAll();
         return $this->tabs[$spec['name']];
+    }
+
+    /** Data rows of a grouped tab: [values, index of last used row]. */
+    private function usedRows(array $spec, array $vals): int
+    {
+        $col = $spec['cutoffCol'];
+        $last = -1;
+        foreach ($vals as $i => $v) {
+            foreach ($v as $c0 => $x) {
+                if ($c0 + 1 === $col || in_array($c0 + 1, $spec['formulaCols'], true)) continue;
+                if (!W::blank($x) && !str_starts_with((string) $x, "\0")) { $last = $i; break; }
+            }
+        }
+        return $last;
+    }
+
+    private static function rowBlank(array $spec, array $v): bool
+    {
+        foreach ($v as $c0 => $x) {
+            if ($c0 + 1 === $spec['cutoffCol'] || in_array($c0 + 1, $spec['formulaCols'], true)) continue;
+            if (!W::blank($x)) return false;
+        }
+        return true;
+    }
+
+    /** The cut-off a tab row belongs to: from its hiring date, else the label it already shows. */
+    private static function rowCutOff(array $spec, array $v): string
+    {
+        $d = (string) ($v[$spec['dateCol'] - 1] ?? '');
+        if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $d)) return W::cutOffFor($d);
+        $l = trim((string) ($v[$spec['cutoffCol'] - 1] ?? ''));
+        return W::cutOffLabel($l) ?: $l;
+    }
+
+    /** True when a grouped tab is out of order: rows not sorted by hiring date, gaps, or wrong / missing labels. */
+    public function needsArrange(string $name): bool
+    {
+        foreach (self::specs() as $spec) {
+            if ($spec['name'] !== $name || !$spec['cutoffCol']) continue;
+            $st = &$this->state($spec);
+            if (!$st) return false;
+            $vals = $st['values'];
+            $last = $this->usedRows($spec, $vals);
+            $prev = '';
+            for ($i = 0; $i <= $last; $i++) {
+                $v = $vals[$i];
+                if (self::rowBlank($spec, $v)) return true;                                    // a gap
+                $d = (string) ($v[$spec['dateCol'] - 1] ?? '');
+                if ($d !== '' && $d < $prev) return true;                                    // not in date order
+                if ($d !== '') $prev = $d;
+                $want = self::rowCutOff($spec, $v);
+                $have = trim((string) ($v[$spec['cutoffCol'] - 1] ?? ''));
+                if ($want !== '' && (W::cutOffLabel($have) ?: $have) !== $want) return true; // wrong or missing label
+            }
+            return false;
+        }
+        return false;
+    }
+
+    /**
+     * Puts a grouped tab (RECRUITMENT) in order: rows sorted by hiring date (then name), blank rows to the bottom,
+     * one merged CUT OFF cell per cut-off with the tab's usual label format, normal row heights, real dates.
+     * Formats, colours and dropdowns move with their rows. Returns a short summary.
+     */
+    public function arrange(string $name): array
+    {
+        $spec = null;
+        foreach (self::specs() as $s) if ($s['name'] === $name) $spec = $s;
+        if (!$spec || !$spec['cutoffCol'] || $this->dry) return ['skipped' => true];
+        $col = $spec['cutoffCol'];
+        $this->sb->flush();
+        $this->tabs = [];
+        $st = &$this->state($spec);
+        if (!$st) return ['skipped' => true];
+        $vals = $st['values'];
+        unset($st);
+        $last = $this->usedRows($spec, $vals);
+        if ($last < 0) return ['rows' => 0];
+        $first = $spec['first'];
+        $lastRow = $first + $last;
+        // Format to copy for the labels: the top cell of the biggest existing group.
+        $source = null; $best = 0;
+        foreach ($this->sb->meta(true)[$name]['merges'] ?? [] as [$t, $b, $l, $r]) {
+            if ($l <= $col && $r >= $col && $t >= $first && $b - $t + 1 > $best) { $best = $b - $t + 1; $source = $t; }
+        }
+        // Dates typed as text become real dates (so they sort and show like the others).
+        foreach ($spec['fields'] as $c => $f) {
+            if (!in_array($f, Config::DATE_FIELDS, true)) continue;
+            for ($i = 0; $i <= $last; $i++) {
+                $d = (string) ($vals[$i][$c - 1] ?? '');
+                if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $d)) $this->sb->write($name, $first + $i, $c, [$d]);
+            }
+        }
+        $dateCols = [];
+        foreach ($spec['fields'] as $c => $f) if (in_array($f, Config::DATE_FIELDS, true)) $dateCols[] = $c;
+        $this->sb->sortRows($name, $first, $lastRow, $col + 1, $spec['width'], $col, [$spec['dateCol'], $spec['nameCol']], $dateCols);
+        // Re-read in the new order, then build one group per cut-off.
+        $this->tabs = [];
+        $st = &$this->state($spec);
+        $vals = $st['values'];
+        unset($st);
+        $last = $this->usedRows($spec, $vals);
+        $groups = []; $labels = array_fill(0, max(0, $lastRow - $first + 1), '');
+        for ($i = 0; $i <= $last; $i++) {
+            $k = self::rowCutOff($spec, $vals[$i]);
+            $g = count($groups) - 1;
+            if ($g >= 0 && $groups[$g]['label'] === $k) $groups[$g]['bottom'] = $first + $i;
+            else $groups[] = ['label' => $k, 'top' => $first + $i, 'bottom' => $first + $i];
+        }
+        foreach ($groups as $g) $labels[$g['top'] - $first] = $g['label'];
+        foreach ($labels as $i => $x) $this->sb->write($name, $first + $i, $col, [$x]);
+        $this->sb->flush();
+        $this->sb->cutOffColumnRebuild($name, $col, $first, $lastRow, array_map(fn($g) => [$g['top'], $g['bottom']], $groups), $source);
+        $this->tabs = [];
+        return ['rows' => $last + 1, 'groups' => count($groups)];
     }
 
     /** Every tab: data rows that are much taller than normal get a normal height. Returns [tab => rows fixed]. */
@@ -378,7 +495,7 @@ final class Sync
             if ($spec['name'] === 'RECRUITMENT' && !$rows && !self::recruitmentPerson($rec)) $wanted = false;
             if ($wanted) {
                 // In tabs grouped by a merged CUT OFF label, a person under the wrong label is moved to the right group.
-                if ($rows && $spec['cutoffCol'] && $spec['remove'] === 'clear' && ($want = W::cutOffLabel($rec['CUT OFF'] ?? '')) !== '') {
+                if ($this->regroup && $rows && $spec['cutoffCol'] && $spec['remove'] === 'clear' && ($want = W::cutOffLabel($rec['CUT OFF'] ?? '')) !== '') {
                     $label = $this->groupLabel($st, $spec['first'] + $rows[0]);
                     if ($label !== null && W::cutOffLabel($label) !== $want) {
                         foreach (array_reverse($rows) as $i) $this->removeRow($st, $i);
@@ -483,7 +600,8 @@ final class Sync
             }
             if (!$isNew && self::same($v, $cur[$c - 1] ?? '')) continue;
             if ($isNew && $v === '' ) continue;
-            if ($c === $spec['cutoffCol'] && $this->inMerge($st, $row)) continue;   // merged CUT OFF label stays
+            // The CUT OFF column of grouped tabs is managed by arrange() (merged labels), never row by row.
+            if ($c === $spec['cutoffCol'] && ($spec['remove'] === 'clear' || $this->inMerge($st, $row))) continue;
             $changes[] = [$c, $v];
         }
         if (!$changes) return false;

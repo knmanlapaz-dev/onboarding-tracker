@@ -298,6 +298,41 @@ final class GoogleSheets implements SheetBackend
         ], true);
     }
 
+    public function sortRows(string $title, int $first, int $last, int $c1, int $c2, int $cutCol, array $byCols, array $dateCols): void
+    {
+        $this->flush();
+        $sid = $this->sheetId($title);
+        $req = [['unmergeCells' => ['range' => ['sheetId' => $sid, 'startRowIndex' => $first - 1, 'endRowIndex' => $last,
+            'startColumnIndex' => $cutCol - 1, 'endColumnIndex' => $cutCol]]]];
+        foreach ($dateCols as $c) $req[] = ['repeatCell' => ['range' => ['sheetId' => $sid, 'startRowIndex' => $first - 1, 'endRowIndex' => $last,
+            'startColumnIndex' => $c - 1, 'endColumnIndex' => $c],
+            'cell' => ['userEnteredFormat' => ['numberFormat' => ['type' => 'DATE', 'pattern' => 'd-mmm-yyyy']]], 'fields' => 'userEnteredFormat.numberFormat']];
+        $req[] = ['sortRange' => ['range' => ['sheetId' => $sid, 'startRowIndex' => $first - 1, 'endRowIndex' => $last,
+            'startColumnIndex' => $c1 - 1, 'endColumnIndex' => $c2],
+            'sortSpecs' => array_map(fn($c) => ['dimensionIndex' => $c - 1, 'sortOrder' => 'ASCENDING'], $byCols)]];
+        $this->batchUpdate($req);
+        $this->meta = null;
+    }
+
+    public function cutOffColumnRebuild(string $title, int $col, int $first, int $last, array $groups, ?int $sourceRow): void
+    {
+        $this->flush();
+        $sid = $this->sheetId($title);
+        $rng = fn($t, $b) => ['sheetId' => $sid, 'startRowIndex' => $t - 1, 'endRowIndex' => $b, 'startColumnIndex' => $col - 1, 'endColumnIndex' => $col];
+        $req = [['unmergeCells' => ['range' => $rng($first, $last)]]];
+        if ($sourceRow) $req[] = ['copyPaste' => ['source' => $rng($sourceRow, $sourceRow), 'destination' => $rng($first, $last), 'pasteType' => 'PASTE_FORMAT']];
+        foreach ($groups as [$t, $b]) {
+            if ($b > $t) $req[] = ['mergeCells' => ['range' => $rng($t, $b), 'mergeType' => 'MERGE_ALL']];
+            if ($b - $t + 1 < 8) $req[] = ['repeatCell' => ['range' => $rng($t, $b),       // too short for sideways text
+                'cell' => ['userEnteredFormat' => ['textRotation' => ['angle' => 0], 'wrapStrategy' => 'WRAP', 'verticalAlignment' => 'MIDDLE', 'horizontalAlignment' => 'CENTER']],
+                'fields' => 'userEnteredFormat(textRotation,wrapStrategy,verticalAlignment,horizontalAlignment)']];
+        }
+        $req[] = ['updateDimensionProperties' => ['range' => ['sheetId' => $sid, 'dimension' => 'ROWS', 'startIndex' => $first - 1, 'endIndex' => $last],
+            'properties' => ['pixelSize' => 21], 'fields' => 'pixelSize']];
+        $this->batchUpdate($req);
+        $this->meta = null;
+    }
+
     public function normalizeRowHeights(string $title, int $first, int $last, int $max = 30): int
     {
         if ($last < $first) return 0;

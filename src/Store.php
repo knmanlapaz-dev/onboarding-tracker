@@ -182,7 +182,6 @@ final class Store
                 foreach ($clean as $k => $v) if ($v === '') $allow[$k] = true;
                 $sx = new Sync($this->sb);
                 $res = $sx->project($rec, $allow);
-                if (array_intersect($res['added'], ['RECRUITMENT', 'DIRECT EMPLOYEES 2026'])) { try { $sx->fixCutOffLayout(); } catch (Throwable $e) {} }
                 $notice = Sync::summary($res) . $this->protectedNote();
                 if ($notice) $this->logNote($rec, $user, $now, $notice);
             } catch (Throwable $e) {
@@ -254,7 +253,6 @@ final class Store
                     $results[] = ['ok' => false, 'status' => 'error', 'message' => $e->getMessage()];
                 }
             }
-            if ($needLayout) { try { $sync->fixCutOffLayout(); } catch (Throwable $e) {} }
             return ['ok' => true, 'results' => $results, 'notice' => $this->protectedNote()];
         } finally {
             $this->unlock();
@@ -393,8 +391,10 @@ final class Store
                 }
             }
             $this->sb->flush();
-            if ($needLayout) { try { $sync->fixCutOffLayout(); } catch (Throwable $e) {} }
-            return ['created' => $created, 'updated' => $updated, 'skippedRows' => $badRows];
+            $hash = md5(json_encode($rows));
+            $needs = false;
+            try { $needs = $sync->needsArrange('RECRUITMENT'); } catch (Throwable $e) {}
+            return ['created' => $created, 'updated' => $updated, 'skippedRows' => $badRows, 'hash' => $hash, 'needsArrange' => $needs];
         } finally {
             $this->unlock();
         }
@@ -700,15 +700,45 @@ final class Store
      * Makes the tabs match APPLICANTS for records [offset, offset+limit).
      * preview=true goes through everyone and changes nothing.
      */
-    /** Only the cut-off column layout (merge groups, normal row heights). */
+    private static function arrangeStamp(): string
+    {
+        return sys_get_temp_dir() . '/obt_arranged_' . md5(Config::spreadsheetId());
+    }
+
+    /**
+     * Tidies RECRUITMENT (sort by hiring date, merged CUT OFF groups) only when nobody has typed in it for
+     * $quietMinutes, so rows never jump while someone is encoding. $pull is pullRecruitment()'s result.
+     */
+    public function maybeArrange(array $pull, int $quietMinutes = 10): array
+    {
+        if (empty($pull['hash'])) return ['arranged' => false];
+        $f = sys_get_temp_dir() . '/obt_quiet_' . md5(Config::spreadsheetId());
+        $prev = is_file($f) ? json_decode((string) @file_get_contents($f), true) : null;
+        if (!is_array($prev) || ($prev['hash'] ?? '') !== $pull['hash']) {
+            @file_put_contents($f, json_encode(['hash' => $pull['hash'], 'since' => time()]));
+            return ['arranged' => false, 'waiting' => 'RECRUITMENT just changed'];
+        }
+        if (empty($pull['needsArrange'])) return ['arranged' => false];
+        if (time() - (int) $prev['since'] < $quietMinutes * 60) return ['arranged' => false, 'waiting' => 'until RECRUITMENT is quiet'];
+        $res = $this->fixLayout();
+        @unlink($f);
+        return ['arranged' => true, 'result' => $res];
+    }
+
+    /** Puts RECRUITMENT (and DIRECT EMPLOYEES 2026 if it can) in order, with one merged CUT OFF cell per cut-off. */
     public function fixLayout(): array
     {
         $this->lock();
         try {
             $sync = new Sync($this->sb);
-            $empty = $sync->removeEmptyRows();
-            $layout = $sync->fixCutOffLayout();
-            return ['ok' => true, 'emptyRowsDeleted' => $empty, 'layoutFixed' => $layout, 'tallRowsFixed' => $sync->normalizeRowHeights()];
+            $out = ['ok' => true];
+            foreach (['RECRUITMENT'] as $tab) {
+                try { $out[$tab] = $sync->arrange($tab); }
+                catch (Throwable $e) { $out[$tab] = 'skipped: ' . (stripos($e->getMessage(), 'protected') !== false ? 'tab is protected' : $e->getMessage()); }
+            }
+            $out['tallRowsFixed'] = $sync->normalizeRowHeights();
+            @touch(self::arrangeStamp());
+            return $out;
         } finally { $this->unlock(); }
     }
 
@@ -733,8 +763,8 @@ final class Store
             }
             $orphans = $preview ? $sync->orphans($data['records']) : [];
             $last = $offset + count($slice) >= count($data['records']);
-            $emptyRows = $last ? $sync->removeEmptyRows($preview) : [];
-            $layout = (!$preview && $last) ? $sync->fixCutOffLayout() : 0;
+            $emptyRows = [];
+            $layout = 0;
             if (!$preview && $last) { try { $sync->normalizeRowHeights(); } catch (Throwable $e) {} }
             $skipped = ($this->sb instanceof GoogleSheets) ? array_values(array_unique($this->sb->skipped)) : [];
             return ['ok' => true, 'skipped' => $skipped, 'total' => count($data['records']), 'done' => $offset + count($slice),

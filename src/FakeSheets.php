@@ -134,6 +134,36 @@ final class FakeSheets implements SheetBackend
         $s['formatted'][$to] = true;
     }
 
+    public function sortRows(string $title, int $first, int $last, int $c1, int $c2, int $cutCol, array $byCols, array $dateCols): void
+    {
+        $sh = &$this->sheet($title);
+        $sh['merges'] = array_values(array_filter($sh['merges'], fn($m) => !($m[2] <= $cutCol && $m[3] >= $cutCol && $m[0] <= $last && $m[1] >= $first)));
+        $rows = [];
+        for ($r = $first; $r <= $last; $r++) $rows[] = array_pad($sh['cells'][$r - 1] ?? [], $c2, '');
+        $part = array_map(fn($row) => array_slice($row, $c1 - 1, $c2 - $c1 + 1), $rows);
+        $key = function ($p) use ($byCols, $c1) {
+            $k = [];
+            foreach ($byCols as $c) { $v = $p[$c - $c1] ?? ''; $k[] = ($v === '' || $v === null) ? [1, ''] : [0, is_numeric($v) ? sprintf('%012.4f', $v) : strtoupper((string) $v)]; }
+            return $k;
+        };
+        usort($part, fn($a, $b) => $key($a) <=> $key($b));
+        foreach ($part as $i => $p) {
+            $r = $first + $i;
+            $row = array_pad($sh['cells'][$r - 1] ?? [], $c2, '');
+            array_splice($row, $c1 - 1, $c2 - $c1 + 1, $p);
+            $sh['cells'][$r - 1] = $row;
+        }
+        $this->save();
+    }
+
+    public function cutOffColumnRebuild(string $title, int $col, int $first, int $last, array $groups, ?int $sourceRow): void
+    {
+        $sh = &$this->sheet($title);
+        $sh['merges'] = array_values(array_filter($sh['merges'], fn($m) => !($m[2] <= $col && $m[3] >= $col && $m[0] <= $last && $m[1] >= $first)));
+        foreach ($groups as [$t, $b]) if ($b > $t) $sh['merges'][] = [$t, $b, $col, $col];
+        $this->save();
+    }
+
     public function normalizeRowHeights(string $title, int $first, int $last, int $max = 30): int { return 0; }
 
     public function cutOffLayout(string $title, int $col, array $unmerge, array $merge, array $heightRows, array $flat): void

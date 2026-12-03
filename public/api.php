@@ -8,7 +8,12 @@ $fn = $_GET['fn'] ?? '';
 function pull_safely(Store $store): ?array
 {
     try {
-        return $store->pullRecruitment(isset($_GET['now']) ? 0 : 20);
+        $p = $store->pullRecruitment(isset($_GET['now']) ? 0 : 20);
+        if (empty($p['skipped'])) {
+            try { $p['arrange'] = $store->maybeArrange($p); } catch (Throwable $e) { $p['arrange'] = ['error' => $e->getMessage()]; }
+        }
+        unset($p['hash']);
+        return $p;
     } catch (Throwable $e) {
         error_log('[onboarding pull] ' . $e->getMessage());
         return ['error' => $e->getMessage()];
