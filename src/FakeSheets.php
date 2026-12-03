@@ -125,6 +125,21 @@ final class FakeSheets implements SheetBackend
         $s['formatted'][$to] = true;
     }
 
+    public function cutOffLayout(string $title, int $col, array $unmerge, array $merge, array $heightRows, array $flat): void
+    {
+        $sh = &$this->sheet($title);
+        foreach ($unmerge as [$t, $b]) {
+            $sh['merges'] = array_values(array_filter($sh['merges'], fn($m) => !($m[2] <= $col && $m[3] >= $col && $m[0] <= $b && $m[1] >= $t)));
+        }
+        foreach ($merge as [$t, $b]) {
+            if ($b <= $t) continue;
+            $sh['merges'][] = [$t, $b, $col, $col];
+            for ($r = $t + 1; $r <= $b; $r++) if (isset($sh['cells'][$r - 1][$col - 1])) $sh['cells'][$r - 1][$col - 1] = '';
+        }
+        $sh['layoutCalls'] = ($sh['layoutCalls'] ?? 0) + 1;
+        $this->save();
+    }
+
     public function copyFormula(string $title, int $fromRow, int $col, int $toRow): void
     {
         $s = &$this->sheet($title);

@@ -35,6 +35,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             case 'tidy':
                 $preview = !empty($in['preview']);
                 json_out($store->tidy($preview, max(0, (int) ($in['offset'] ?? 0)), $preview ? 1000000 : 15));
+            case 'layout':
+                json_out($store->fixLayout());
             default:
                 json_out(['ok' => false, 'error' => 'Unknown action'], 400);
         }

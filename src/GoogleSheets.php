@@ -116,10 +116,17 @@ final class GoogleSheets implements SheetBackend
         }
     }
 
-    private function batchUpdate(array $requests): void
+    private function batchUpdate(array $requests, bool $tolerant = false): void
     {
         if (!$requests) return;
-        $this->http('POST', $this->api . $this->id . ':batchUpdate', ['requests' => $requests]);
+        if (!$tolerant) { $this->http('POST', $this->api . $this->id . ':batchUpdate', ['requests' => $requests]); return; }
+        try {
+            $this->http('POST', $this->api . $this->id . ':batchUpdate', ['requests' => $requests]);
+        } catch (RuntimeException $e) {
+            if (stripos($e->getMessage(), 'protected') === false) throw $e;
+            // Formatting/merging a protected area: skip it (values are still written where allowed) and report it.
+            $this->skipped[] = 'formatting in a protected range (' . (array_key_first($requests[0]) ?? 'change') . ')';
+        }
     }
 
     public function meta(bool $refresh = false): array
@@ -269,7 +276,25 @@ final class GoogleSheets implements SheetBackend
         $this->batchUpdate([
             ['copyPaste' => ['source' => $src, 'destination' => $dst, 'pasteType' => 'PASTE_FORMAT']],
             ['copyPaste' => ['source' => $src, 'destination' => $dst, 'pasteType' => 'PASTE_DATA_VALIDATION']],
-        ]);
+        ], true);
+    }
+
+    public function cutOffLayout(string $title, int $col, array $unmerge, array $merge, array $heightRows, array $flat): void
+    {
+        $this->flush();
+        $sid = $this->sheetId($title);
+        $rng = fn($t, $b) => ['sheetId' => $sid, 'startRowIndex' => $t - 1, 'endRowIndex' => $b, 'startColumnIndex' => $col - 1, 'endColumnIndex' => $col];
+        $req = [];
+        foreach ($unmerge as [$t, $b]) $req[] = ['unmergeCells' => ['range' => $rng($t, $b)]];
+        foreach ($merge as [$t, $b]) if ($b > $t) $req[] = ['mergeCells' => ['range' => $rng($t, $b), 'mergeType' => 'MERGE_ALL']];
+        foreach ($flat as [$t, $b]) $req[] = ['repeatCell' => ['range' => $rng($t, $b),
+            'cell' => ['userEnteredFormat' => ['textRotation' => ['angle' => 0], 'wrapStrategy' => 'WRAP', 'verticalAlignment' => 'MIDDLE', 'horizontalAlignment' => 'CENTER']],
+            'fields' => 'userEnteredFormat(textRotation,wrapStrategy,verticalAlignment,horizontalAlignment)']];
+        foreach ($heightRows as [$t, $b]) $req[] = ['updateDimensionProperties' => [
+            'range' => ['sheetId' => $sid, 'dimension' => 'ROWS', 'startIndex' => $t - 1, 'endIndex' => $b],
+            'properties' => ['pixelSize' => 21], 'fields' => 'pixelSize']];
+        foreach (array_chunk($req, 200) as $chunk) $this->batchUpdate($chunk, true);
+        $this->meta = null;
     }
 
     public function copyFormula(string $title, int $fromRow, int $col, int $toRow): void
@@ -279,7 +304,7 @@ final class GoogleSheets implements SheetBackend
         $this->batchUpdate([['copyPaste' => [
             'source' => ['sheetId' => $sid, 'startRowIndex' => $fromRow - 1, 'endRowIndex' => $fromRow, 'startColumnIndex' => $col - 1, 'endColumnIndex' => $col],
             'destination' => ['sheetId' => $sid, 'startRowIndex' => $toRow - 1, 'endRowIndex' => $toRow, 'startColumnIndex' => $col - 1, 'endColumnIndex' => $col],
-            'pasteType' => 'PASTE_FORMULA']]]);
+            'pasteType' => 'PASTE_FORMULA']]], true);
     }
 
     public function addSheet(string $title, array $headers, array $textCols = [], array $dateCols = []): void

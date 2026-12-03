@@ -44,4 +44,10 @@ interface SheetBackend
     public function append(string $title, array $rows): void;
 
     public function url(?string $tab = null): string;
+
+    /**
+     * Cut-off column layout: unmerges $unmerge ([top,bottom] row ranges in column $col), merges each $merge range,
+     * and gives rows $heightRows ([top,bottom]) a normal height. $flat ranges get horizontal, wrapped text.
+     */
+    public function cutOffLayout(string $title, int $col, array $unmerge, array $merge, array $heightRows, array $flat): void;
 }

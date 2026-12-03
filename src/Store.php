@@ -180,7 +180,9 @@ final class Store
             try {
                 $allow = [];
                 foreach ($clean as $k => $v) if ($v === '') $allow[$k] = true;
-                $res = (new Sync($this->sb))->project($rec, $allow);
+                $sx = new Sync($this->sb);
+                $res = $sx->project($rec, $allow);
+                if (array_intersect($res['added'], ['RECRUITMENT', 'DIRECT EMPLOYEES 2026'])) { try { $sx->fixCutOffLayout(); } catch (Throwable $e) {} }
                 $notice = Sync::summary($res) . $this->protectedNote();
                 if ($notice) $this->logNote($rec, $user, $now, $notice);
             } catch (Throwable $e) {
@@ -241,7 +243,7 @@ final class Store
             $sync = new Sync($this->sb);
             $rows = $sync->tabValues('RECRUITMENT') ?? [];
             foreach (Sync::specs() as $sp) if ($sp['name'] === 'RECRUITMENT') $spec = $sp;   // columns as the tab's header shows them
-            $badRows = 0;
+            $badRows = 0; $needLayout = false;
             $byId = []; $byKey = [];
             foreach ($data['records'] as $i => $r) {
                 $byId[$r['APPLICANT ID']] = $i;
@@ -290,6 +292,7 @@ final class Store
                         $updated++;
                     }
                     $res = $sync->project($rec, []);
+                    if (array_intersect($res['added'], ['RECRUITMENT', 'DIRECT EMPLOYEES 2026'])) $needLayout = true;
                     $note = Sync::summary($res);
                     if ($changed && $note && ($res['added'] || $res['removed'] || $res['moved'])) $this->logNote($rec, $who, $now, $note);
                 } else {
@@ -313,12 +316,14 @@ final class Store
                     $byKey[W::nameKey($rec['FULL NAME'], $rec['HIRING DATE'])][] = $i;
                     $this->logChanges($rec['APPLICANT ID'], $rec['FULL NAME'], [], $rec, $who, $now, 'CREATE');
                     $res = $sync->project($rec, []);
+                    if (array_intersect($res['added'], ['RECRUITMENT', 'DIRECT EMPLOYEES 2026'])) $needLayout = true;
                     $note = Sync::summary($res);
                     if ($note) $this->logNote($rec, $who, $now, $note);
                     $created++;
                 }
             }
             $this->sb->flush();
+            if ($needLayout) { try { $sync->fixCutOffLayout(); } catch (Throwable $e) {} }
             return ['created' => $created, 'updated' => $updated, 'skippedRows' => $badRows];
         } finally {
             $this->unlock();
@@ -625,6 +630,13 @@ final class Store
      * Makes the tabs match APPLICANTS for records [offset, offset+limit).
      * preview=true goes through everyone and changes nothing.
      */
+    /** Only the cut-off column layout (merge groups, normal row heights). */
+    public function fixLayout(): array
+    {
+        $this->lock();
+        try { return ['ok' => true, 'layoutFixed' => (new Sync($this->sb))->fixCutOffLayout()]; } finally { $this->unlock(); }
+    }
+
     public function tidy(bool $preview, int $offset = 0, int $limit = 1000000): array
     {
         $this->lock();
@@ -641,9 +653,10 @@ final class Store
                 $dup += $res['duplicatesRemoved'];
             }
             $orphans = $preview ? $sync->orphans($data['records']) : [];
+            $layout = (!$preview && $offset + count($slice) >= count($data['records'])) ? $sync->fixCutOffLayout() : 0;
             $skipped = ($this->sb instanceof GoogleSheets) ? array_values(array_unique($this->sb->skipped)) : [];
             return ['ok' => true, 'skipped' => $skipped, 'total' => count($data['records']), 'done' => $offset + count($slice),
-                'perTab' => $per, 'duplicates' => $dup, 'orphans' => array_slice($orphans, 0, 20), 'orphanCount' => count($orphans)];
+                'perTab' => $per, 'duplicates' => $dup, 'layoutFixed' => $layout, 'orphans' => array_slice($orphans, 0, 20), 'orphanCount' => count($orphans)];
         } finally {
             $this->unlock();
         }

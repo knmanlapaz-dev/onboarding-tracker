@@ -191,6 +191,63 @@ final class Sync
         return $this->tabs[$spec['name']];
     }
 
+    /**
+     * Tidies the merged CUT OFF column: consecutive rows with the same cut-off become one merged cell, and rows that
+     * were added on their own (tall, with a sideways label each) get a normal height. Returns how many groups changed.
+     */
+    public function fixCutOffLayout(): int
+    {
+        if ($this->dry) return 0;
+        $changed = 0;
+        $this->sb->flush();
+        $meta = $this->sb->meta(true);
+        foreach (self::specs() as $spec) {
+            $col = $spec['cutoffCol'];
+            if (!$col || $spec['remove'] !== 'clear' || !isset($meta[$spec['name']])) continue;
+            $this->tabs = [];                          // re-read: rows may have moved
+            $st = &$this->state($spec);
+            if (!$st) { unset($st); continue; }
+            $merges = [];
+            foreach ($meta[$spec['name']]['merges'] ?? [] as $m) if ($m[2] <= $col && $m[3] >= $col) $merges[] = $m;
+            $mergeAt = function (int $row) use ($merges) { foreach ($merges as $m) if ($row >= $m[0] && $row <= $m[1]) return $m; return null; };
+            $vals = $st['values'];
+            $n = count($vals);
+            $blocks = []; $cur = null;
+            for ($i = 0; $i < $n; $i++) {
+                $row = $spec['first'] + $i;
+                $label = trim((string) ($vals[$i][$col - 1] ?? ''));
+                $key = W::cutOffLabel($label) ?: W::norm($label);
+                if ($key === '') { $cur = null; continue; }
+                if ($cur !== null && $blocks[$cur]['key'] === $key && $blocks[$cur]['bottom'] === $row - 1) $blocks[$cur]['bottom'] = $row;
+                else { $blocks[] = ['key' => $key, 'label' => $label, 'top' => $row, 'bottom' => $row]; $cur = count($blocks) - 1; }
+            }
+            $unmerge = []; $merge = []; $heights = []; $flat = [];
+            foreach ($blocks as $b) {
+                if (($e = $mergeAt($b['bottom'])) && $e[1] > $b['bottom']) $b['bottom'] = $e[1];   // never cut a merge in half
+                if (($e = $mergeAt($b['top'])) && $e[0] < $b['top']) $b['top'] = $e[0];
+                $m = $mergeAt($b['top']);
+                if ($m && $m[0] === $b['top'] && $m[1] === $b['bottom']) continue;          // already one merged cell
+                $wide = false; $loose = [];
+                for ($r = $b['top']; $r <= $b['bottom']; $r++) {
+                    $mm = $mergeAt($r);
+                    if ($mm && $mm[3] > $col) $wide = true;
+                    if (!$mm) $loose[] = $r;
+                }
+                if ($wide) continue;                                                         // a merge across columns: leave it
+                if ($b['top'] === $b['bottom'] && !$loose) continue;
+                $unmerge[] = [$b['top'], $b['bottom']];
+                $merge[] = [$b['top'], $b['bottom']];
+                foreach ($loose as $r) $heights[] = [$r, $r];
+                if ($b['bottom'] - $b['top'] + 1 < 6) $flat[] = [$b['top'], $b['bottom']];
+                if ($b['bottom'] > $b['top']) { $this->sb->write($spec['name'], $b['top'], $col, [$b['label']]); $changed++; }
+            }
+            if ($merge) $this->sb->cutOffLayout($spec['name'], $col, $unmerge, $merge, $heights, $flat);
+            unset($st);
+        }
+        $this->tabs = [];
+        return $changed;
+    }
+
     /** Values of a tab, for the importer. */
     public function tabValues(string $name): ?array
     {
