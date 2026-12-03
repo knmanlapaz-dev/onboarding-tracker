@@ -319,10 +319,19 @@ final class GoogleSheets implements SheetBackend
         $this->flush();
         $sid = $this->sheetId($title);
         $rng = fn($t, $b) => ['sheetId' => $sid, 'startRowIndex' => $t - 1, 'endRowIndex' => $b, 'startColumnIndex' => $col - 1, 'endColumnIndex' => $col];
+        $dataLast = $groups ? max(array_column($groups, 1)) : $first - 1;
         $req = [['unmergeCells' => ['range' => $rng($first, $last)]]];
-        if ($sourceRow) $req[] = ['copyPaste' => ['source' => $rng($sourceRow, $sourceRow), 'destination' => $rng($first, $last), 'pasteType' => 'PASTE_FORMAT']];
+        // Empty rows below the last person: plain cells, no label style.
+        if ($last > $dataLast) $req[] = ['repeatCell' => ['range' => $rng($dataLast + 1, $last), 'cell' => ['userEnteredFormat' => new stdClass()], 'fields' => 'userEnteredFormat']];
+        if ($sourceRow && $dataLast >= $first) $req[] = ['copyPaste' => ['source' => $rng($sourceRow, $sourceRow), 'destination' => $rng($first, $dataLast), 'pasteType' => 'PASTE_FORMAT']];
         foreach ($groups as [$t, $b]) {
             if ($b > $t) $req[] = ['mergeCells' => ['range' => $rng($t, $b), 'mergeType' => 'MERGE_ALL']];
+            // Same style everywhere; the label stays inside its own cell, centred. Short groups get a smaller font.
+            $fmt = ['wrapStrategy' => 'CLIP', 'verticalAlignment' => 'MIDDLE', 'horizontalAlignment' => 'CENTER'];
+            $fields = 'userEnteredFormat(wrapStrategy,verticalAlignment,horizontalAlignment)';
+            $n = $b - $t + 1;
+            if ($n < 8) { $fmt['textFormat'] = ['fontSize' => $n <= 2 ? 6 : ($n <= 4 ? 7 : 9)]; $fields = 'userEnteredFormat(wrapStrategy,verticalAlignment,horizontalAlignment,textFormat.fontSize)'; }
+            $req[] = ['repeatCell' => ['range' => $rng($t, $b), 'cell' => ['userEnteredFormat' => $fmt], 'fields' => $fields]];
         }
         $req[] = ['updateDimensionProperties' => ['range' => ['sheetId' => $sid, 'dimension' => 'ROWS', 'startIndex' => $first - 1, 'endIndex' => $last],
             'properties' => ['pixelSize' => 21], 'fields' => 'pixelSize']];
