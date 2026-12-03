@@ -74,6 +74,22 @@ final class W
         return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($b), 4));
     }
 
+    /**
+     * Payroll cut-off period for a hiring date: the 8th to the 22nd, or the 23rd to the 7th of the next month.
+     * 2026-11-13 -> "November 8-22", 2026-11-25 -> "November 23-December 7", 2026-12-03 -> "November 23-December 7".
+     */
+    public static function cutOffFor(string $ymd): string
+    {
+        if (!preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $ymd, $m)) return '';
+        $y = (int) $m[1]; $mo = (int) $m[2]; $d = (int) $m[3];
+        if (!checkdate($mo, $d, $y)) return '';
+        $name = fn($month) => date('F', mktime(0, 0, 0, $month, 1, 2000));
+        if ($d >= 8 && $d <= 22) return $name($mo) . ' 8-22';
+        $start = $d >= 23 ? $mo : ($mo === 1 ? 12 : $mo - 1);
+        $end = $start === 12 ? 1 : $start + 1;
+        return $name($start) . ' 23-' . $name($end) . ' 7';
+    }
+
     public static function blank($v): bool { return $v === '' || $v === null; }
 
     public static function norm($v): string

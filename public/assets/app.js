@@ -370,10 +370,23 @@ function changes() {
 }
 function dirtyCount() { return DRAFT ? Object.keys(changes()).length : 0; }
 
+var MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+/** Same rule as the server: the 8th-22nd, or the 23rd to the 7th of the next month. */
+function cutOffFor(ymd) {
+  var d = parseD(ymd); if (!d) return '';
+  var day = d.getDate(), m = d.getMonth();
+  if (day >= 8 && day <= 22) return MONTHS[m] + ' 8-22';
+  var start = day >= 23 ? m : (m + 11) % 12;
+  return MONTHS[start] + ' 23-' + MONTHS[(start + 1) % 12] + ' 7';
+}
 function fld(key, label, o) {
   o = o || {};
   var v = DRAFT[key] || '', ch = CUR && v !== (CUR[key] || '') ? ' changed' : '';
   var list = o.list || CFG.lists[key], input;
+  if (o.auto) {
+    var c = cutOffFor(DRAFT['HIRING DATE']) || v;
+    return '<div class="f"><label>' + esc(label) + '</label><input value="' + esc(c) + '" readonly tabindex="-1" placeholder="Set when a hiring date is entered" style="background:#f8fafc;color:var(--muted)"></div>';
+  }
   if (list) {
     var all = list.slice(); if (v && all.indexOf(v) === -1) all.unshift(v);
     input = '<select data-k="' + esc(key) + '"><option value="">—</option>' + all.map(function (x) { return '<option value="' + esc(x) + '"' + (x === v ? ' selected' : '') + '>' + esc(o.raw ? x : title(x)) + '</option>'; }).join('') + '</select>';
@@ -419,7 +432,7 @@ function drawPanel() {
       '</div></div><div class="section"><h4>Contact</h4><div class="form">' +
       fld('CONTACT NO.', 'Contact number', {type: 'tel', ph: '0917 123 4567'}) + fld('EMAIL ADDRESS', 'Email', {type: 'email'}) +
       '</div></div><div class="section"><h4>Tracking</h4><div class="form">' +
-      fld('ASSIGNED TO', 'Assigned to', {raw: true}) + fld('CUT OFF', 'Cut off', {ph: 'e.g. December 1-15'}) +
+      fld('ASSIGNED TO', 'Assigned to', {raw: true}) + fld('CUT OFF', 'Cut off (from hiring date)', {auto: true}) +
       fld('DATE ENCODED', 'Date encoded') + fld('ENCODED BY', 'Encoded by', {raw: true}) +
       (exit ? fld('EXIT REASON', 'Reason for ' + title(r.STAGE).toLowerCase(), {full: true, area: true}) : '') +
       fld('NOTES', 'Notes', {full: true, area: true, ph: 'Anything the team should know'}) +
@@ -460,6 +473,7 @@ function drawPanel() {
     var h = function () {
       var k = el.getAttribute('data-k'); DRAFT[k] = el.value;
       if (CUR) el.parentNode.classList.toggle('changed', (el.value || '') !== (CUR[k] || ''));
+      if (k === 'HIRING DATE') { var co = document.querySelector('#pBody input[readonly]'); if (co) co.value = cutOffFor(el.value); }
       footMsg();
     };
     el.addEventListener('input', h); el.addEventListener('change', h);

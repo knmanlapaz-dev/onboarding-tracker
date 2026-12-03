@@ -47,7 +47,7 @@ final class Demo
         foreach ($people as $i => [$n, $pos, $dep, $stage, $h, $as, $done]) {
             $id = W::uuid();
             $phone = '09' . sprintf('%09d', 171234560 + $i * 7919);
-            $recruit[] = [$i === 0 ? 'DEC 1-15' : '', $d($h), 'PROBATIONARY', $n, $pos, $dep, $phone, strtolower(preg_replace('/[^A-Za-z]/', '', explode(',', $n)[0])) . $i . '@example.com',
+            $recruit[] = [$i === 0 ? W::cutOffFor(W::serialToDate($d(20))->format('Y-m-d')) : '', $d($h), 'PROBATIONARY', $n, $pos, $dep, $phone, strtolower(preg_replace('/[^A-Za-z]/', '', explode(',', $n)[0])) . $i . '@example.com',
                 $stage, '25000', '2000', $d(-10 + $i), 'Ren', 'APPROVED', $i % 3 ? 'APPROVED' : 'FOR CHECKING', $stage === 'FOR DEPLOYMENT' ? 'SIGNED' : 'FOR SIGNING',
                 '', $done >= 19 ? 'COMPLETE' : 'INCOMPLETE', '', '', $id];
             $reqs = [];
