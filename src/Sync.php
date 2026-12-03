@@ -192,6 +192,61 @@ final class Sync
     }
 
     /**
+     * Deletes empty rows between people in the RECRUITMENT / DIRECT EMPLOYEES tabs (rows left blank when someone
+     * moved on). Cut-off groups keep their label. Returns [tab => rows deleted]; a protected tab is skipped.
+     */
+    public function removeEmptyRows(bool $preview = false): array
+    {
+        $out = [];
+        $this->sb->flush();
+        $meta = $this->sb->meta(true);
+        foreach (self::specs() as $spec) {
+            $col = $spec['cutoffCol'];
+            if ($spec['remove'] !== 'clear' || !isset($meta[$spec['name']])) continue;
+            $this->tabs = [];
+            $st = &$this->state($spec);
+            if (!$st) { unset($st); continue; }
+            $vals = $st['values'];
+            unset($st);
+            $isBlank = function ($v) use ($spec, $col) {
+                foreach ($v as $i => $x) {
+                    if ($i + 1 === $col || in_array($i + 1, $spec['formulaCols'], true)) continue;
+                    if (!W::blank($x)) return false;
+                }
+                return true;
+            };
+            $lastUsed = -1;
+            foreach ($vals as $i => $v) if (!$isBlank($v)) $lastUsed = $i;
+            $del = []; $keepLabels = [];
+            for ($i = 0; $i <= $lastUsed; $i++) {
+                if ($isBlank($vals[$i])) $del[] = $spec['first'] + $i;
+                else $keepLabels[] = $col ? trim((string) ($vals[$i][$col - 1] ?? '')) : '';
+            }
+            $out[$spec['name']] = count($del);
+            if (!$del || $preview || $this->dry) continue;
+            try {
+                $this->sb->deleteRows($spec['name'], $del);
+            } catch (Throwable $e) {
+                $out[$spec['name']] = 'skipped: ' . (stripos($e->getMessage(), 'protected') !== false ? 'tab is protected' : $e->getMessage());
+                continue;
+            }
+            // A merged cut-off keeps its text only in its top cell: write each group's label back to its (new) top cell.
+            if ($col) {
+                $m2 = $this->sb->meta(true)[$spec['name']]['merges'] ?? [];
+                foreach ($m2 as [$top, $bottom, $left, $right]) {
+                    if ($left > $col || $right < $col || $bottom < $top) continue;
+                    $k = $top - $spec['first'];
+                    if ($k < 0 || $k >= count($keepLabels) || $keepLabels[$k] === '') continue;
+                    $this->sb->write($spec['name'], $top, $col, [$keepLabels[$k]]);
+                }
+                $this->sb->flush();
+            }
+        }
+        $this->tabs = [];
+        return $out;
+    }
+
+    /**
      * Tidies the merged CUT OFF column: consecutive rows with the same cut-off become one merged cell, and rows that
      * were added on their own (tall, with a sideways label each) get a normal height. Returns how many groups changed.
      */

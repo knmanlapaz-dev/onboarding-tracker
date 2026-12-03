@@ -109,6 +109,15 @@ final class FakeSheets implements SheetBackend
         foreach ($s['merges'] as &$m) {
             if ($m[0] > $row) { $m[0]--; $m[1]--; } elseif ($m[1] >= $row) { $m[1]--; }
         }
+        unset($m);
+        $s['merges'] = array_values(array_filter($s['merges'], fn($m) => $m[1] >= $m[0]));   // fully deleted merges vanish
+    }
+
+    public function deleteRows(string $title, array $rows): void
+    {
+        rsort($rows);
+        foreach ($rows as $r) $this->deleteRow($title, $r);
+        $this->save();
     }
 
     public function ensureRows(string $title, int $rows): void

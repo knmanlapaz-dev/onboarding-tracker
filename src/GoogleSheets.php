@@ -247,6 +247,22 @@ final class GoogleSheets implements SheetBackend
         $this->meta = null;
     }
 
+    public function deleteRows(string $title, array $rows): void
+    {
+        if (!$rows) return;
+        $this->flush();
+        $sid = $this->sheetId($title);
+        rsort($rows);
+        $req = []; $runs = [];
+        foreach ($rows as $r) {                        // bottom-up, joining neighbours into one range
+            $k = count($runs) - 1;
+            if ($k >= 0 && $runs[$k][0] === $r + 1) $runs[$k][0] = $r; else $runs[] = [$r, $r];
+        }
+        foreach ($runs as [$t, $b]) $req[] = ['deleteDimension' => ['range' => ['sheetId' => $sid, 'dimension' => 'ROWS', 'startIndex' => $t - 1, 'endIndex' => $b]]];
+        foreach (array_chunk($req, 300) as $chunk) $this->batchUpdate($chunk);
+        $this->meta = null;
+    }
+
     public function ensureRows(string $title, int $rows): void
     {
         $m = $this->meta();

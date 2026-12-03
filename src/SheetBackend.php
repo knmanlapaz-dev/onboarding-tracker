@@ -25,6 +25,9 @@ interface SheetBackend
 
     public function deleteRow(string $title, int $row): void;
 
+    /** Deletes several rows in one go (1-based row numbers, any order). */
+    public function deleteRows(string $title, array $rows): void;
+
     /** Makes the grid have at least $rows rows. */
     public function ensureRows(string $title, int $rows): void;
 

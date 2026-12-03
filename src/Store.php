@@ -634,7 +634,11 @@ final class Store
     public function fixLayout(): array
     {
         $this->lock();
-        try { return ['ok' => true, 'layoutFixed' => (new Sync($this->sb))->fixCutOffLayout()]; } finally { $this->unlock(); }
+        try {
+            $sync = new Sync($this->sb);
+            $empty = $sync->removeEmptyRows();
+            return ['ok' => true, 'emptyRowsDeleted' => $empty, 'layoutFixed' => $sync->fixCutOffLayout()];
+        } finally { $this->unlock(); }
     }
 
     public function tidy(bool $preview, int $offset = 0, int $limit = 1000000): array
@@ -653,10 +657,12 @@ final class Store
                 $dup += $res['duplicatesRemoved'];
             }
             $orphans = $preview ? $sync->orphans($data['records']) : [];
-            $layout = (!$preview && $offset + count($slice) >= count($data['records'])) ? $sync->fixCutOffLayout() : 0;
+            $last = $offset + count($slice) >= count($data['records']);
+            $emptyRows = $last ? $sync->removeEmptyRows($preview) : [];
+            $layout = (!$preview && $last) ? $sync->fixCutOffLayout() : 0;
             $skipped = ($this->sb instanceof GoogleSheets) ? array_values(array_unique($this->sb->skipped)) : [];
             return ['ok' => true, 'skipped' => $skipped, 'total' => count($data['records']), 'done' => $offset + count($slice),
-                'perTab' => $per, 'duplicates' => $dup, 'layoutFixed' => $layout, 'orphans' => array_slice($orphans, 0, 20), 'orphanCount' => count($orphans)];
+                'perTab' => $per, 'duplicates' => $dup, 'layoutFixed' => $layout, 'emptyRows' => $emptyRows, 'orphans' => array_slice($orphans, 0, 20), 'orphanCount' => count($orphans)];
         } finally {
             $this->unlock();
         }
