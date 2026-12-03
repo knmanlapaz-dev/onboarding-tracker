@@ -104,6 +104,19 @@ final class Sync
                 }
                 $values[] = $v;
             }
+            // A merged CUT OFF cell only holds its label in the top row: give every row in the group that label.
+            if ($s['cutoffCol']) {
+                foreach ($meta[$s['name']]['merges'] ?? [] as [$top, $bottom, $left, $right]) {
+                    if ($left > $s['cutoffCol'] || $right < $s['cutoffCol'] || $bottom <= $top) continue;
+                    $ti = $top - $s['first'];
+                    $label = ($ti >= 0 && isset($values[$ti])) ? $values[$ti][$s['cutoffCol'] - 1] : '';
+                    if ($label === '') continue;
+                    for ($r = max($top, $s['first']); $r <= $bottom; $r++) {
+                        $i = $r - $s['first'];
+                        if (isset($values[$i]) && $values[$i][$s['cutoffCol'] - 1] === '') $values[$i][$s['cutoffCol'] - 1] = $label;
+                    }
+                }
+            }
             $hasFormula = [];
             foreach ($s['formulaCols'] as $c) {
                 $f = (string) ($forms[$fi++][0][$c - 1] ?? '');
