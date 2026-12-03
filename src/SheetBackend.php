@@ -52,5 +52,8 @@ interface SheetBackend
      * Cut-off column layout: unmerges $unmerge ([top,bottom] row ranges in column $col), merges each $merge range,
      * and gives rows $heightRows ([top,bottom]) a normal height. $flat ranges get horizontal, wrapped text.
      */
+    /** Rows between $first and $last taller than $max pixels get a normal height. Returns how many. */
+    public function normalizeRowHeights(string $title, int $first, int $last, int $max = 30): int;
+
     public function cutOffLayout(string $title, int $col, array $unmerge, array $merge, array $heightRows, array $flat): void;
 }

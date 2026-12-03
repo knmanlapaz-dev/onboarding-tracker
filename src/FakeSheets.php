@@ -134,6 +134,8 @@ final class FakeSheets implements SheetBackend
         $s['formatted'][$to] = true;
     }
 
+    public function normalizeRowHeights(string $title, int $first, int $last, int $max = 30): int { return 0; }
+
     public function cutOffLayout(string $title, int $col, array $unmerge, array $merge, array $heightRows, array $flat): void
     {
         $sh = &$this->sheet($title);

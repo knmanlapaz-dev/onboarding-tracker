@@ -2,7 +2,8 @@
 /**
  * SHEET TAB SYNC
  * APPLICANTS is the master list (one row per person). This keeps the working tabs in line with it:
- *   active stages -> RECRUITMENT + ONBOARDING
+ *   every stage   -> RECRUITMENT (people stay there; other tabs get a copy)
+ *   active stages -> ONBOARDING
  *   DEPLOYED      -> DIRECT EMPLOYEES 2026 + COMPLETE REQUIREMENTS
  *   exits         -> WITHDRAW            (change in Config::TAB_RULES)
  * Rules: a person is found by APPLICANT ID (or OTHER IDS; a row with no ID is claimed by
@@ -191,6 +192,22 @@ final class Sync
         return $this->tabs[$spec['name']];
     }
 
+    /** Every tab: data rows that are much taller than normal get a normal height. Returns [tab => rows fixed]. */
+    public function normalizeRowHeights(): array
+    {
+        $out = [];
+        $this->sb->flush();
+        foreach (self::specs() as $spec) {
+            $st = &$this->state($spec);
+            if (!$st) { unset($st); continue; }
+            $last = $spec['first'] + count($st['values']) - 1;
+            unset($st);
+            try { $out[$spec['name']] = $this->sb->normalizeRowHeights($spec['name'], $spec['first'], $last); }
+            catch (Throwable $e) { $out[$spec['name']] = 'skipped: ' . $e->getMessage(); }
+        }
+        return $out;
+    }
+
     /**
      * Deletes empty rows between people in the RECRUITMENT / DIRECT EMPLOYEES tabs (rows left blank when someone
      * moved on). Cut-off groups keep their label. Returns [tab => rows deleted]; a protected tab is skipped.
@@ -355,7 +372,11 @@ final class Sync
             $st = &$this->state($spec);
             if (!$st) { unset($st); continue; }
             $rows = $this->findRows($st, $rec, $ids);
-            if (self::belongs($spec, $rec['STAGE'] ?? '')) {
+            $wanted = self::belongs($spec, $rec['STAGE'] ?? '');
+            // RECRUITMENT keeps everyone who has been there (they are never taken out). People who only ever
+            // existed in the other tabs (e.g. older direct hires) are not added to it.
+            if ($spec['name'] === 'RECRUITMENT' && !$rows && !self::recruitmentPerson($rec)) $wanted = false;
+            if ($wanted) {
                 // In tabs grouped by a merged CUT OFF label, a person under the wrong label is moved to the right group.
                 if ($rows && $spec['cutoffCol'] && $spec['remove'] === 'clear' && ($want = W::cutOffLabel($rec['CUT OFF'] ?? '')) !== '') {
                     $label = $this->groupLabel($st, $spec['first'] + $rows[0]);
@@ -385,6 +406,13 @@ final class Sync
         }
         if (!$this->dry) $this->sb->flush();
         return $res;
+    }
+
+    /** Was this person in RECRUITMENT (imported from it, or added in the app / typed in the tab)? */
+    public static function recruitmentPerson(array $rec): bool
+    {
+        $from = (string) ($rec['IMPORTED FROM'] ?? '');
+        return $from === '' || str_contains($from, 'RECRUITMENT') || !preg_match('/ONBOARDING|DIRECT|COMPLETE|WITHDRAW/', $from);
     }
 
     public static function belongs(array $spec, string $stage): bool
@@ -449,7 +477,10 @@ final class Sync
         $changes = [];
         foreach ($target as $c => $v) {
             $field = $spec['fields'][$c] ?? 'APPLICANT ID';
-            if ($v === '' && !($allowBlank[$field] ?? false)) continue;
+            if ($v === '' && !($allowBlank[$field] ?? false)) {
+                // Blank in APPLICANTS: leave the cell, unless what is there clearly belongs to another column.
+                if ($isNew || W::fitsField($field, $cur[$c - 1] ?? '')) continue;
+            }
             if (!$isNew && self::same($v, $cur[$c - 1] ?? '')) continue;
             if ($isNew && $v === '' ) continue;
             if ($c === $spec['cutoffCol'] && $this->inMerge($st, $row)) continue;   // merged CUT OFF label stays

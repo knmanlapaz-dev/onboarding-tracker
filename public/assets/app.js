@@ -316,7 +316,11 @@ function renderPipeline() {
 
 // ---------- saving ----------
 var QUEUE = {};
-function sheetNote(res) { return res.notice && /^Sheet tabs/.test(res.notice) ? ' · Google Sheet updated' : ''; }
+function sheetNote(res) {
+  var m = res.notice && res.notice.match(/NOT COMPLETE: ([^.]*\.)/);
+  if (m) return '. But ' + m[1].charAt(0).toLowerCase() + m[1].slice(1) + ' Ask the sheet owner to unlock it.';
+  return res.notice && /^Sheet tabs/.test(res.notice) ? ' · Google Sheet updated' : '';
+}
 function quickSave(rec, patch, okMsg) {
   var id = rec['APPLICANT ID'];
   var before = Object.assign({}, rec);
@@ -329,7 +333,7 @@ function quickSave(rec, patch, okMsg) {
       var latest = find(id) || rec;
       call('waSaveApplicant', [id, patch, latest['UPDATED AT'], ACTOR], function (res) {
         PENDING--; setSync(PENDING > 0);
-        if (res.ok) { replaceRec(res.record, 'STAGE', patch.STAGE ? title(before.STAGE) + ' → ' + title(patch.STAGE) : ''); toast(okMsg + sheetNote(res), /could not/i.test(res.notice || '')); }
+        if (res.ok) { replaceRec(res.record, 'STAGE', patch.STAGE ? title(before.STAGE) + ' → ' + title(patch.STAGE) : ''); toast(okMsg + sheetNote(res), /could not|NOT COMPLETE/i.test(res.notice || '')); }
         else if (res.conflict) { replaceRec(res.record); toast(res.message, true); }
         render(); resolve();
       }, function (e) {
@@ -534,7 +538,7 @@ function saveDraft(_unused, okMsg) {
       if (!wasNew && !patch.STAGE) ACTIVITY[0].field = Object.keys(patch).length === 1 ? Object.keys(patch)[0] : Object.keys(patch).length + ' fields';
       CUR = res.record; DRAFT = Object.assign({}, res.record);
       drawPanel(); render();
-      toast((okMsg || (wasNew ? displayName(res.record['FULL NAME']) + ' added' : 'Changes saved')) + sheetNote(res), /could not/i.test(res.notice || ''));
+      toast((okMsg || (wasNew ? displayName(res.record['FULL NAME']) + ' added' : 'Changes saved')) + sheetNote(res), /could not|NOT COMPLETE/i.test(res.notice || ''));
     } else if (res.conflict) {
       replaceRec(res.record); CUR = res.record; DRAFT = Object.assign({}, res.record); drawPanel(); render(); toast(res.message, true);
     } else if (res.duplicate) {

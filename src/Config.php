@@ -36,7 +36,8 @@ final class Config
 
     /** Which sheet tabs a person appears in, by stage. */
     public const TAB_RULES = [
-        'RECRUITMENT' => ['FOR REQUIREMENTS', 'FOR ORIENTATION', 'FOR CONTRACT SIGNING', 'FOR DEPLOYMENT'],
+        // Everyone stays in RECRUITMENT whatever their stage (person's rule, 2026-12-03); other tabs get a copy.
+        'RECRUITMENT' => self::STAGES,
         'ONBOARDING' => ['FOR REQUIREMENTS', 'FOR ORIENTATION', 'FOR CONTRACT SIGNING', 'FOR DEPLOYMENT'],
         'COMPLETE REQUIREMENTS' => ['DEPLOYED'],
         'DIRECT EMPLOYEES 2026' => ['DEPLOYED'],

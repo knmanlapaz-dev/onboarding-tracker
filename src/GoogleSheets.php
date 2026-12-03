@@ -292,7 +292,33 @@ final class GoogleSheets implements SheetBackend
         $this->batchUpdate([
             ['copyPaste' => ['source' => $src, 'destination' => $dst, 'pasteType' => 'PASTE_FORMAT']],
             ['copyPaste' => ['source' => $src, 'destination' => $dst, 'pasteType' => 'PASTE_DATA_VALIDATION']],
+            // Normal height, and no wrapping in the (narrow, often hidden) Applicant ID column, so the row is not tall.
+            ['updateDimensionProperties' => ['range' => ['sheetId' => $sid, 'dimension' => 'ROWS', 'startIndex' => $to - 1, 'endIndex' => $to],
+                'properties' => ['pixelSize' => 21], 'fields' => 'pixelSize']],
         ], true);
+    }
+
+    public function normalizeRowHeights(string $title, int $first, int $last, int $max = 30): int
+    {
+        if ($last < $first) return 0;
+        $this->flush();
+        $res = $this->http('GET', $this->api . $this->id . '?ranges=' . rawurlencode(self::a1($title, $first, 1, $last, 1)) .
+            '&fields=' . rawurlencode('sheets(data(startRow,rowMetadata(pixelSize,hiddenByUser)))'));
+        $data = $res['sheets'][0]['data'][0] ?? [];
+        $start = ($data['startRow'] ?? ($first - 1)) + 1;
+        $tall = [];
+        foreach ($data['rowMetadata'] ?? [] as $i => $m) {
+            if (!empty($m['hiddenByUser'])) continue;
+            if (($m['pixelSize'] ?? 21) > $max) $tall[] = $start + $i;
+        }
+        if (!$tall) return 0;
+        $sid = $this->sheetId($title);
+        $req = []; $runs = [];
+        foreach ($tall as $r) { $k = count($runs) - 1; if ($k >= 0 && $runs[$k][1] === $r - 1) $runs[$k][1] = $r; else $runs[] = [$r, $r]; }
+        foreach ($runs as [$t, $b]) $req[] = ['updateDimensionProperties' => ['range' => ['sheetId' => $sid, 'dimension' => 'ROWS', 'startIndex' => $t - 1, 'endIndex' => $b],
+            'properties' => ['pixelSize' => 21], 'fields' => 'pixelSize']];
+        foreach (array_chunk($req, 300) as $chunk) $this->batchUpdate($chunk, true);
+        return count($tall);
     }
 
     public function cutOffLayout(string $title, int $col, array $unmerge, array $merge, array $heightRows, array $flat): void

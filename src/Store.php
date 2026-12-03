@@ -267,7 +267,11 @@ final class Store
         if (!($this->sb instanceof GoogleSheets) || !$this->sb->skipped) return '';
         $list = array_unique($this->sb->skipped);
         $this->sb->skipped = [];
-        return ' Skipped protected cells: ' . implode(', ', array_slice($list, 0, 6)) . (count($list) > 6 ? ' and ' . (count($list) - 6) . ' more' : '') .
+        $tabs = [];
+        foreach ($list as $r) if (preg_match("/^'(.+?)'!/", $r, $m)) $tabs[$m[1]] = true;
+        $lead = $tabs ? ' NOT COMPLETE: the ' . implode(' and ', array_keys($tabs)) . ' tab' . (count($tabs) > 1 ? 's are' : ' is') .
+            ' protected, so this person\'s row there could not be filled in.' : '';
+        return $lead . ' Skipped protected cells: ' . implode(', ', array_slice($list, 0, 6)) . (count($list) > 6 ? ' and ' . (count($list) - 6) . ' more' : '') .
             '. Give the app\'s service account edit rights in Data > Protect sheets and ranges.';
     }
 
@@ -703,7 +707,8 @@ final class Store
         try {
             $sync = new Sync($this->sb);
             $empty = $sync->removeEmptyRows();
-            return ['ok' => true, 'emptyRowsDeleted' => $empty, 'layoutFixed' => $sync->fixCutOffLayout()];
+            $layout = $sync->fixCutOffLayout();
+            return ['ok' => true, 'emptyRowsDeleted' => $empty, 'layoutFixed' => $layout, 'tallRowsFixed' => $sync->normalizeRowHeights()];
         } finally { $this->unlock(); }
     }
 
@@ -716,7 +721,11 @@ final class Store
             $per = [];
             foreach (Sync::specs() as $s) $per[$s['name']] = ['added' => 0, 'updated' => 0, 'removed' => 0, 'moved' => 0];
             $dup = 0;
-            $slice = array_slice($data['records'], $offset, $limit);
+            // Oldest hiring date first, so rows added at the bottom of a tab come out in cut-off order.
+            $ordered = $data['records'];
+            usort($ordered, fn($a, $b) => [($a['HIRING DATE'] ?? '') ?: '9999', (string) $a['FULL NAME'], (string) $a['APPLICANT ID']]
+                <=> [($b['HIRING DATE'] ?? '') ?: '9999', (string) $b['FULL NAME'], (string) $b['APPLICANT ID']]);
+            $slice = array_slice($ordered, $offset, $limit);
             foreach ($slice as $rec) {
                 $res = $sync->project($rec, null);
                 foreach (['added', 'updated', 'removed', 'moved'] as $k) foreach ($res[$k] as $t) $per[$t][$k]++;
@@ -726,6 +735,7 @@ final class Store
             $last = $offset + count($slice) >= count($data['records']);
             $emptyRows = $last ? $sync->removeEmptyRows($preview) : [];
             $layout = (!$preview && $last) ? $sync->fixCutOffLayout() : 0;
+            if (!$preview && $last) { try { $sync->normalizeRowHeights(); } catch (Throwable $e) {} }
             $skipped = ($this->sb instanceof GoogleSheets) ? array_values(array_unique($this->sb->skipped)) : [];
             return ['ok' => true, 'skipped' => $skipped, 'total' => count($data['records']), 'done' => $offset + count($slice),
                 'perTab' => $per, 'duplicates' => $dup, 'layoutFixed' => $layout, 'emptyRows' => $emptyRows, 'orphans' => array_slice($orphans, 0, 20), 'orphanCount' => count($orphans)];

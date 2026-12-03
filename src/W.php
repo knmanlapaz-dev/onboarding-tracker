@@ -144,4 +144,20 @@ final class W
     {
         return array_values(array_filter(array_map('trim', explode(',', (string) ($rec['OTHER IDS'] ?? ''))), 'strlen'));
     }
+
+    /** False when a cell value clearly belongs to another column (e.g. a phone number under EMAIL ADDRESS). */
+    public static function fitsField(string $field, $value): bool
+    {
+        $v = trim((string) $value);
+        if ($v === '') return true;
+        $isPhone = (bool) preg_match('/^[\d\s+().\/-]{7,}$/', $v);
+        $isStage = in_array(self::normalizeStage($v), Config::STAGES, true) && !str_contains($v, '@') && !$isPhone;
+        switch ($field) {
+            case 'EMAIL ADDRESS': return str_contains($v, '@') || (!$isPhone && !$isStage);
+            case 'CONTACT NO.': return !str_contains($v, '@') && !preg_match('/[A-Za-z]{4,}/', $v);
+            case 'STAGE': return $isStage;
+            case 'DEPARTMENT': return !str_contains($v, '@') && !$isPhone && !preg_match('/^(FOR |DEPLOYED$|WITHDRAWN$)/i', $v);
+        }
+        return true;
+    }
 }
