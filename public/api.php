@@ -66,6 +66,12 @@ try {
                 isset($in['expectedUpdatedAt']) ? (string) $in['expectedUpdatedAt'] : null,
                 (string) ($in['actor'] ?? '')
             ));
+        case 'batchCreate':
+            if ($_SERVER['REQUEST_METHOD'] !== 'POST') json_out(['ok' => false, 'error' => 'POST required'], 405);
+            $in = json_in();
+            $rows = is_array($in['rows'] ?? null) ? array_values($in['rows']) : [];
+            if (count($rows) > 50) json_out(['ok' => false, 'error' => 'At most 50 rows per request.'], 400);
+            json_out($store->batchCreate($rows, (string) ($in['actor'] ?? ''), !empty($in['allowDuplicates'])));
         default:
             json_out(['ok' => false, 'error' => 'Unknown action'], 404);
     }

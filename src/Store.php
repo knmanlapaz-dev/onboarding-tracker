@@ -195,6 +195,72 @@ final class Store
         }
     }
 
+    /**
+     * Batch upload: creates many applicants at once (one read of APPLICANTS, then each person is added to the tabs).
+     * $rows: list of field => value (FULL NAME required; dates as YYYY-MM-DD). People already in the system
+     * (same name and hiring date) are skipped unless $allowDuplicates. Returns one result per row, in order.
+     */
+    public function batchCreate(array $rows, string $actor, bool $allowDuplicates = false): array
+    {
+        $this->lock();
+        try {
+            $data = $this->readAll();
+            $user = trim(substr(preg_replace("/[^\\w .,@'-]/u", '', $actor), 0, 60)) ?: 'Web app';
+            $user .= ' (batch upload)';
+            $now = new DateTimeImmutable('now');
+            $sync = new Sync($this->sb);
+            $results = []; $needLayout = false;
+            foreach (array_slice($rows, 0, 50) as $i => $row) {
+                try {
+                    if (!is_array($row)) throw new RuntimeException('Bad row.');
+                    if (isset($row['STAGE'])) $row['STAGE'] = W::normalizeStage($row['STAGE']);
+                    if (isset($row['STAGE']) && !in_array($row['STAGE'], Config::STAGES, true)) $row['STAGE'] = '';
+                    $clean = self::cleanPatch(array_intersect_key($row, array_flip(Config::BATCH_FIELDS)));
+                    $clean = array_filter($clean, fn($v) => $v !== '');
+                    if (($clean['FULL NAME'] ?? '') === '') throw new RuntimeException('Full name is missing.');
+                    $dup = self::findDuplicate($data['records'], $clean['FULL NAME'], $clean['HIRING DATE'] ?? '');
+                    if ($dup && !$allowDuplicates) {
+                        $results[] = ['ok' => false, 'status' => 'duplicate', 'id' => $dup['APPLICANT ID'],
+                            'message' => 'Already in the system (' . ($dup['STAGE'] ?: 'no stage') . ').'];
+                        continue;
+                    }
+                    $rec = self::blankRecord();
+                    $rec['APPLICANT ID'] = W::uuid();
+                    $rec['STAGE'] = Config::STAGES[0];
+                    $rec['CREATED AT'] = W::iso($now);
+                    $rec['DATE ENCODED'] = W::today();
+                    foreach (Config::REQUIREMENTS as $q) $rec[$q] = 'PENDING';
+                    foreach ($clean as $k => $v) $rec[$k] = $v;
+                    if (in_array($rec['STAGE'], Config::EXIT_STAGES, true)) $rec['EXIT REASON'] = 'Added by batch upload';
+                    $rec['IMPORTED FROM'] = 'batch upload';
+                    self::computeRequirements($rec);
+                    $rec['UPDATED AT'] = W::iso($now);
+                    $rec['UPDATED BY'] = $user;
+                    $rn = $this->writeRecord($data, $rec, null);
+                    $data['records'][] = $rec;
+                    $data['rowNumbers'][] = $rn;
+                    $this->logChanges($rec['APPLICANT ID'], $rec['FULL NAME'], [], $rec, $user, $now, 'CREATE');
+                    $note = '';
+                    try {
+                        $res = $sync->project($rec, []);
+                        if (array_intersect($res['added'], ['RECRUITMENT', 'DIRECT EMPLOYEES 2026'])) $needLayout = true;
+                        $note = Sync::summary($res);
+                        if ($note) $this->logNote($rec, $user, $now, $note);
+                    } catch (Throwable $e) {
+                        $note = 'Saved, but the sheet tabs could not be updated: ' . $e->getMessage();
+                    }
+                    $results[] = ['ok' => true, 'status' => 'added', 'id' => $rec['APPLICANT ID'], 'message' => $note];
+                } catch (Throwable $e) {
+                    $results[] = ['ok' => false, 'status' => 'error', 'message' => $e->getMessage()];
+                }
+            }
+            if ($needLayout) { try { $sync->fixCutOffLayout(); } catch (Throwable $e) {} }
+            return ['ok' => true, 'results' => $results, 'notice' => $this->protectedNote()];
+        } finally {
+            $this->unlock();
+        }
+    }
+
     /** Mentions cells the sheet's protection stopped us from writing (and forgets them). */
     public function protectedNote(): string
     {

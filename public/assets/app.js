@@ -19,6 +19,7 @@ var API = {
   waListApplicants: function () { return ['GET', 'list']; },
   extractColumns: function () { return ['GET', 'extractColumns']; },
   waGetHistory: function (id) { return ['GET', 'history&id=' + encodeURIComponent(id)]; },
+  batchCreate: function (rows, actor, allowDuplicates) { return ['POST', 'batchCreate', {rows: rows, actor: actor, allowDuplicates: !!allowDuplicates}]; },
   waSaveApplicant: function (id, patch, expectedUpdatedAt, actor) {
     return ['POST', 'save', {id: id, patch: patch, expectedUpdatedAt: expectedUpdatedAt, actor: actor}];
   }
@@ -762,4 +763,173 @@ function mExcel() {
     XLSX.writeFile(wb, 'Missing info' + (MF.field ? ' - ' + pretty(MF.field) : '') + '.xlsx');
     toast('Excel file downloaded');
   });
+}
+
+// ---------- batch upload ----------
+var BCOLS = [
+  ['HIRING DATE', 'HIRING DATE', /^(HIRINGDATE|DATEHIRED|HIRED)$/],
+  ['EMPLOYMENT STATUS', 'EMPLOYMENT STATUS', /^EMPLOYMENTSTATUS$/],
+  ['FULL NAME (Last, First, Middle)', 'FULL NAME', /^(FULLNAME|NAME|EMPLOYEENAME|APPLICANTNAME)/],
+  ['POSITION', 'POSITION', /^POSITION$/],
+  ['CONTACT NO.', 'CONTACT NO.', /^(CONTACTNO|CONTACTNUMBER|CONTACT|MOBILENO|MOBILENUMBER|PHONE)$/],
+  ['EMAIL ADDRESS', 'EMAIL ADDRESS', /^(EMAILADDRESS|EMAIL)$/],
+  ['APPLICATION STATUS', 'STAGE', /^(APPLICATIONSTATUS|STATUS|STAGE)$/],
+  ['DEPARTMENT', 'DEPARTMENT', /^(DEPARTMENT|DEPT)$/],
+  ['BASIC SALARY', 'BASIC SALARY', /^(BASICSALARY|SALARY)$/],
+  ['ALLOWANCES/DE-MINIMIS', 'ALLOWANCES', /^(ALLOWANCES?|DEMINIMIS|ALLOWANCESDEMINIMIS|ALLOWANCEDEMINIMIS)/],
+  ['DATE ENCODED', 'DATE ENCODED', /^DATEENCODED$/],
+  ['ENCODED BY', 'ENCODED BY', /^ENCODEDBY$/]
+];
+var BATCH = null;   // {rows: [{data, problems, dup}], allowDup}
+function bKey(h) { return String(h || '').toUpperCase().replace(/\(.*?\)/g, '').replace(/[^A-Z]/g, ''); }
+function bDate(v) {
+  if (v == null || v === '') return '';
+  if (typeof v === 'number' && v > 20000 && v < 80000) { var d = new Date(Date.UTC(1899, 11, 30) + Math.round(v) * 86400000); return d.toISOString().slice(0, 10); }
+  if (v instanceof Date && !isNaN(v)) return v.getFullYear() + '-' + ('0' + (v.getMonth() + 1)).slice(-2) + '-' + ('0' + v.getDate()).slice(-2);
+  var s = String(v).trim(), m;
+  if ((m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/))) return m[1] + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[3]).slice(-2);
+  if ((m = s.match(/^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2,4})$/))) { var y = m[3].length === 2 ? '20' + m[3] : m[3]; return y + '-' + ('0' + m[1]).slice(-2) + '-' + ('0' + m[2]).slice(-2); }   // M/D/YYYY
+  var mon = {JAN:1,FEB:2,MAR:3,APR:4,MAY:5,JUN:6,JUL:7,AUG:8,SEP:9,SEPT:9,OCT:10,NOV:11,DEC:12};
+  if ((m = s.match(/^(\d{1,2})[\s-]+([A-Za-z]{3,})\.?[\s,-]+(\d{4})$/)) && mon[m[2].slice(0, 3).toUpperCase()]) return m[3] + '-' + ('0' + mon[m[2].slice(0, 3).toUpperCase()]).slice(-2) + '-' + ('0' + m[1]).slice(-2);
+  if ((m = s.match(/^([A-Za-z]{3,})\.?\s+(\d{1,2}),?\s+(\d{4})$/)) && mon[m[1].slice(0, 3).toUpperCase()]) return m[3] + '-' + ('0' + mon[m[1].slice(0, 3).toUpperCase()]).slice(-2) + '-' + ('0' + m[2]).slice(-2);
+  return '?' + s;
+}
+function bStage(v) {
+  var s = String(v || '').trim().toUpperCase();
+  if (!s) return '';
+  if (CFG.stages.indexOf(s) !== -1) return s;
+  if (/^WITHDRAW/.test(s)) return 'WITHDRAWN'; if (/^RESIGN/.test(s)) return 'RESIGNED'; if (/^CANCEL/.test(s)) return 'CANCELLED';
+  if (s.indexOf('DEPLOYED') !== -1) return 'DEPLOYED'; if (s.indexOf('DEPLOYMENT') !== -1) return 'FOR DEPLOYMENT';
+  if (s.indexOf('CONTRACT') !== -1) return 'FOR CONTRACT SIGNING'; if (s.indexOf('ORIENTATION') !== -1) return 'FOR ORIENTATION';
+  if (s.indexOf('REQUIREMENT') !== -1) return 'FOR REQUIREMENTS';
+  return '?' + v;
+}
+function openBatch() {
+  BATCH = null;
+  $('batchModal').className = 'modal on';
+  bStep1();
+}
+function bStep1(msg) {
+  $('batchBody').innerHTML =
+    '<p>Add many applicants at once. Use the template, or copy rows straight from a Google Sheet. Each person is added to the system and to the RECRUITMENT and ONBOARDING tabs, the same as <b>Add applicant</b>.</p>' +
+    '<div class="bcols">' + BCOLS.map(function (c) { return '<span>' + esc(c[0]) + '</span>'; }).join('') + '</div>' +
+    '<div class="bopts"><button class="btn" onclick="bTemplate()">⬇ Download template</button>' +
+    '<label class="btn primary">⬆ Choose Excel or CSV file<input type="file" accept=".xlsx,.xls,.csv" style="display:none" onchange="bFile(this.files[0])"></label></div>' +
+    '<div class="bor">or paste rows copied from a sheet</div>' +
+    '<textarea id="bPaste" rows="6" placeholder="Copy the rows in Google Sheets (with or without the header row) and paste them here"></textarea>' +
+    '<div class="acts"><button class="btn" onclick="closeModal(\'batchModal\')">Cancel</button><button class="btn primary" onclick="bPasted()">Check rows</button></div>' +
+    (msg ? '<div class="bmsg bad">' + esc(msg) + '</div>' : '');
+}
+function bTemplate() {
+  loadScript('assets/vendor/xlsx.full.min.js', function () {
+    var ws = XLSX.utils.aoa_to_sheet([BCOLS.map(function (c) { return c[0]; })]);
+    ws['!cols'] = BCOLS.map(function (c) { return {wch: c[1] === 'FULL NAME' ? 34 : c[1] === 'EMAIL ADDRESS' ? 28 : 18}; });
+    var wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, 'APPLICANTS');
+    var notes = XLSX.utils.aoa_to_sheet([['How to fill in'], ['HIRING DATE and DATE ENCODED: a date, e.g. 12/14/2026 or 14-Dec-2026.'], ['APPLICATION STATUS: ' + CFG.stages.join(', ') + ' (blank = ' + CFG.stages[0] + ').'],
+      ['FULL NAME is required. CUT OFF is filled in automatically from the hiring date.'], ['Leave cells blank if unknown; you can fill them in later on the Missing info page.']]);
+    notes['!cols'] = [{wch: 110}];
+    XLSX.utils.book_append_sheet(wb, notes, 'HOW TO');
+    XLSX.writeFile(wb, 'Applicants batch upload template.xlsx');
+  });
+}
+function bFile(file) {
+  if (!file) return;
+  loadScript('assets/vendor/xlsx.full.min.js', function () {
+    var r = new FileReader();
+    r.onload = function () {
+      try {
+        var wb = XLSX.read(new Uint8Array(r.result), {type: 'array', cellDates: false});
+        var ws = wb.Sheets[wb.SheetNames[0]];
+        bParse(XLSX.utils.sheet_to_json(ws, {header: 1, raw: true, defval: ''}));
+      } catch (e) { bStep1('Could not read that file: ' + e.message); }
+    };
+    r.readAsArrayBuffer(file);
+  });
+}
+function bPasted() {
+  var t = ($('bPaste').value || '').replace(/\r/g, '');
+  if (!t.trim()) return bStep1('Paste some rows first, or choose a file.');
+  bParse(t.split('\n').map(function (l) { return l.split('\t'); }));
+}
+function bParse(aoa) {
+  aoa = aoa.filter(function (r) { return r.some(function (c) { return String(c).trim() !== ''; }); });
+  if (!aoa.length) return bStep1('No rows found.');
+  // Find a header row in the first 6 rows; otherwise use the template order.
+  var map = null, start = 0;
+  for (var h = 0; h < Math.min(6, aoa.length) && !map; h++) {
+    var m = {}, hits = 0;
+    aoa[h].forEach(function (cell, ci) { var k = bKey(cell); BCOLS.forEach(function (c) { if (k && c[2].test(k) && !(c[1] in m)) { m[c[1]] = ci; hits++; } }); });
+    if (hits >= 3 && 'FULL NAME' in m) { map = m; start = h + 1; }
+  }
+  if (!map) { map = {}; BCOLS.forEach(function (c, i) { map[c[1]] = i; }); }
+  var seen = {}, rows = [];
+  aoa.slice(start).forEach(function (r) {
+    var d = {}, problems = [];
+    BCOLS.forEach(function (c) { var ci = map[c[1]]; d[c[1]] = ci == null ? '' : (r[ci] == null ? '' : r[ci]); });
+    ['HIRING DATE', 'DATE ENCODED'].forEach(function (f) { d[f] = bDate(d[f]); if (d[f].charAt(0) === '?') { problems.push(pretty(f) + ' "' + d[f].slice(1) + '" is not a date'); d[f] = ''; } });
+    d.STAGE = bStage(d.STAGE); if (d.STAGE.charAt(0) === '?') { problems.push('Status "' + d.STAGE.slice(1) + '" is unknown, ' + title(CFG.stages[0]) + ' will be used'); d.STAGE = ''; }
+    Object.keys(d).forEach(function (k) { d[k] = String(d[k]).trim(); });
+    if (d['EMPLOYMENT STATUS']) d['EMPLOYMENT STATUS'] = d['EMPLOYMENT STATUS'].toUpperCase();
+    if (d['EMAIL ADDRESS'] && d['EMAIL ADDRESS'].indexOf('@') === -1) problems.push('Email has no @');
+    var err = !d['FULL NAME'] ? 'Full name is missing' : '';
+    var key = d['FULL NAME'].toUpperCase().replace(/[^A-Z]/g, '') + '|' + d['HIRING DATE'];
+    var dup = '';
+    if (!err && seen[key]) dup = 'Listed twice in this upload';
+    if (!err && !dup) {
+      var nk = d['FULL NAME'].toUpperCase().replace(/[^A-Z]/g, '');
+      var hit = RECORDS.find(function (x) { return String(x['FULL NAME']).toUpperCase().replace(/[^A-Z]/g, '') === nk && (!d['HIRING DATE'] || !x['HIRING DATE'] || x['HIRING DATE'] === d['HIRING DATE']); });
+      if (hit) dup = 'Already in the system (' + title(hit.STAGE) + ')';
+    }
+    seen[key] = 1;
+    rows.push({data: d, problems: problems, err: err, dup: dup, result: null});
+  });
+  if (!rows.length) return bStep1('Only a header row was found.');
+  BATCH = {rows: rows, allowDup: false, running: false};
+  bPreview();
+}
+function bWillAdd(r) { return !r.err && (!r.dup || (BATCH.allowDup && r.dup.indexOf('twice') === -1)); }
+function bPreview() {
+  var rows = BATCH.rows, add = rows.filter(bWillAdd).length;
+  var nErr = rows.filter(function (r) { return r.err; }).length, nDup = rows.filter(function (r) { return !r.err && r.dup; }).length;
+  var done = rows.some(function (r) { return r.result; });
+  var body = rows.map(function (r, i) {
+    var st = r.result ? (r.result.ok ? '<span class="bst ok">Added</span>' : '<span class="bst ' + (r.result.status === 'duplicate' ? 'warn' : 'bad') + '">' + esc(r.result.message) + '</span>')
+      : r.err ? '<span class="bst bad">' + esc(r.err) + '</span>' : r.dup ? '<span class="bst warn">' + esc(r.dup) + (bWillAdd(r) ? ', will add anyway' : ', skipped') + '</span>' : '<span class="bst ok">Ready</span>';
+    var p = r.problems.length ? '<div class="bprob">' + r.problems.map(esc).join('<br>') + '</div>' : '';
+    var d = r.data;
+    return '<tr><td class="num">' + (i + 1) + '</td><td>' + st + p + '</td><td><b>' + esc(d['FULL NAME']) + '</b><div class="meta">' + esc(d.POSITION) + '</div></td><td>' + (d['HIRING DATE'] ? fmtD(d['HIRING DATE']) : '<span class="miss">—</span>') +
+      '<div class="meta">' + esc(d['HIRING DATE'] ? cutOffFor(d['HIRING DATE']) : '') + '</div></td><td>' + esc(d['EMPLOYMENT STATUS']) + '</td><td>' + esc(d.DEPARTMENT) + '</td><td>' + esc(d['CONTACT NO.']) + '<div class="meta">' + esc(d['EMAIL ADDRESS']) + '</div></td><td>' + esc(title(d.STAGE || CFG.stages[0])) + '</td><td>' + esc(d['BASIC SALARY']) + (d.ALLOWANCES ? '<div class="meta">+ ' + esc(d.ALLOWANCES) + '</div>' : '') + '</td><td>' + esc(d['ENCODED BY']) + '<div class="meta">' + (d['DATE ENCODED'] ? fmtD(d['DATE ENCODED']) : '') + '</div></td></tr>';
+  }).join('');
+  $('batchBody').innerHTML =
+    '<div class="bsum"><b>' + rows.length + '</b> rows · <b class="okc">' + add + '</b> ready to add' + (nDup ? ' · <b class="warnc">' + nDup + '</b> duplicate' + (nDup > 1 ? 's' : '') : '') + (nErr ? ' · <b class="badc">' + nErr + '</b> with errors (skipped)' : '') + '</div>' +
+    (nDup && !done ? '<label class="bchk"><input type="checkbox" ' + (BATCH.allowDup ? 'checked' : '') + ' onchange="BATCH.allowDup=this.checked;bPreview()"> Add people who are already in the system anyway</label>' : '') +
+    '<div class="tbl-wrap bwrap"><table class="tbl"><thead><tr><th>#</th><th>Check</th><th>Name / position</th><th>Hiring date / cut off</th><th>Employment</th><th>Department</th><th>Contact / email</th><th>Status</th><th>Salary</th><th>Encoded by</th></tr></thead><tbody>' + body + '</tbody></table></div>' +
+    '<div class="bmsg" id="bProg"></div>' +
+    '<div class="acts">' + (done ? '<button class="btn primary" onclick="closeModal(\'batchModal\')">Close</button>'
+      : '<button class="btn" onclick="bStep1()">Back</button><button class="btn primary" id="bGo" onclick="bRun()" ' + (add ? '' : 'disabled') + '>Add ' + add + ' applicant' + (add === 1 ? '' : 's') + '</button>') + '</div>';
+}
+function bRun() {
+  if (BATCH.running) return;
+  BATCH.running = true;
+  var todo = BATCH.rows.filter(bWillAdd), chunks = [];
+  for (var i = 0; i < todo.length; i += 20) chunks.push(todo.slice(i, i + 20));
+  var added = 0, failed = 0;
+  $('bGo').disabled = true;
+  (function next(k) {
+    if (k >= chunks.length) {
+      BATCH.running = false; bPreview();
+      $('bProg').innerHTML = '<span class="okc">' + added + ' added</span>' + (failed ? ' · <span class="badc">' + failed + ' not added (see the list)</span>' : '') + '. The Google Sheet has been updated.';
+      reload(true); toast(added + ' applicant' + (added === 1 ? '' : 's') + ' added');
+      return;
+    }
+    $('bProg').textContent = 'Adding… ' + added + ' of ' + todo.length + ' done. Keep this window open.';
+    var ch = chunks[k];
+    call('batchCreate', [ch.map(function (r) { var o = {}; Object.keys(r.data).forEach(function (f) { if (r.data[f] !== '') o[f] = r.data[f]; }); return o; }), ACTOR, BATCH.allowDup], function (res) {
+      res.results.forEach(function (x, j) { ch[j].result = x; if (x.ok) added++; else failed++; });
+      next(k + 1);
+    }, function (e) {
+      ch.forEach(function (r) { r.result = {ok: false, status: 'error', message: (e && e.message) || 'Failed'}; failed++; });
+      next(k + 1); return 'handled';
+    });
+  })(0);
 }

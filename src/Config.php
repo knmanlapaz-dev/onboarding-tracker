@@ -51,6 +51,10 @@ final class Config
         'DATE VERIFIED', 'LAST SUBMISSION RECEIVED', 'LAST FOLLOW-UP SENT', 'FOLLOW-UP COUNT',
         'EXIT REASON', 'NOTES',
     ];
+    /** Columns of the batch upload template, in order (template title => APPLICANTS field). */
+    public const BATCH_FIELDS = ['HIRING DATE', 'EMPLOYMENT STATUS', 'FULL NAME', 'POSITION', 'CONTACT NO.', 'EMAIL ADDRESS',
+        'STAGE', 'DEPARTMENT', 'BASIC SALARY', 'ALLOWANCES', 'DATE ENCODED', 'ENCODED BY'];
+
     public const SYSTEM_COLUMNS = ['CREATED AT', 'UPDATED AT', 'UPDATED BY', 'IMPORTED FROM', 'OTHER IDS'];
     public const DATE_FIELDS = ['HIRING DATE', 'DATE ENCODED', 'DATE VERIFIED', 'LAST SUBMISSION RECEIVED', 'LAST FOLLOW-UP SENT'];
     public const HISTORY_HEADERS = ['WHEN', 'WHO', 'APPLICANT ID', 'NAME', 'ACTION', 'FIELD', 'CHANGE'];
