@@ -105,9 +105,16 @@ header('Referrer-Policy: no-referrer');
 
   <div class="card">
     <h2><span class="num">3</span>Tidy up the tabs</h2>
-    <p>Puts each person in exactly the tabs their stage belongs to (one row each), moves rows that are in the wrong tab and removes duplicate rows. <b>Make a copy of the spreadsheet first</b> (File &gt; Make a copy). Preview changes nothing.</p>
+    <p>Puts each person in exactly the tabs their stage belongs to (one row each), adds copies to the tabs their stage needs and updates every row they have (nothing is moved or deleted). <b>Make a copy of the spreadsheet first</b> (File &gt; Make a copy). Preview changes nothing.</p>
     <button onclick="tidy(true)">Preview</button><button class="primary" onclick="tidy(false)">Tidy up now</button>
     <pre id="out3"></pre>
+  </div>
+
+  <div class="card">
+    <h2><span class="num">4</span>Arrange RECRUITMENT</h2>
+    <p>Sorts RECRUITMENT by hiring date and rebuilds the CUT OFF column: one merged cell per cut-off in the same style, empty rows at the bottom, normal row heights. Nothing is deleted. The app also does this by itself after 10 minutes without typing in the tab, so run it when nobody is encoding.</p>
+    <button class="primary" onclick="arrange()">Arrange now</button>
+    <pre id="out4"></pre>
   </div>
 </div>
 <script>
@@ -165,6 +172,13 @@ function fmtTidy(d, preview) {
   lines.push('Duplicate rows ' + (preview ? 'to remove' : 'removed') + ': ' + d.duplicates);
   if (d.orphanCount) lines.push('Rows not in APPLICANTS (left as they are): ' + d.orphanCount + '\n  ' + d.orphans.slice(0, 8).join('\n  '));
   return lines.join('\n');
+}
+function arrange() {
+  show('out4', 'Arranging… keep this page open.');
+  post({action: 'layout'}).then(function (d) {
+    var r = d.RECRUITMENT || {};
+    show('out4', typeof r === 'string' ? r : 'Done: ' + (r.rows || 0) + ' rows in ' + (r.groups || 0) + ' cut-off groups.', typeof r === 'string' ? 'bad' : 'ok');
+  }).catch(function (e) { show('out4', e.message, 'bad'); });
 }
 function tidy(preview) {
   if (!preview && !confirm('Tidy up the tabs now? Make sure you have a backup copy of the spreadsheet.')) return;
