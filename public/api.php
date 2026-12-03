@@ -24,6 +24,23 @@ try {
             ]);
         case 'list':
             json_out(['ok' => true, 'records' => $store->readAll()['records'], 'activity' => $store->recentActivity(25)]);
+        case 'extractColumns':
+            // Column titles exactly as in the DIRECT EMPLOYEES 2026 tab, with the APPLICANTS field each one shows.
+            $spec = null;
+            foreach (Sync::specs() as $sp) if ($sp['name'] === 'DIRECT EMPLOYEES 2026') $spec = $sp;
+            $spec = $spec ?? ['name' => 'DIRECT EMPLOYEES 2026', 'headerRow' => 4, 'fields' => Sync::specs()[0]['fields']];
+            $width = 20;
+            $titles = [];
+            if (isset($store->sb->meta()[$spec['name']])) {
+                $titles = $store->sb->read([[$spec['name'], $spec['headerRow'], $spec['headerRow'], $width]], 'FORMATTED_VALUE')[0][0] ?? [];
+            }
+            $cols = [];
+            for ($c = 1; $c <= $width; $c++) {
+                $f = $spec['fields'][$c] ?? '';
+                $t = trim(preg_replace('/\s+/', ' ', (string) ($titles[$c - 1] ?? '')));
+                $cols[] = ['title' => $t !== '' ? $t : ($f !== '' ? $f : W::colLetter($c)), 'field' => $f];
+            }
+            json_out(['ok' => true, 'columns' => $cols]);
         case 'history':
             json_out(['ok' => true, 'items' => $store->history((string) ($_GET['id'] ?? ''))]);
         case 'save':

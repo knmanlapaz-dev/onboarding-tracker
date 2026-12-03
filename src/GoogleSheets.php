@@ -11,6 +11,8 @@ final class GoogleSheets implements SheetBackend
     private int $tokenExp = 0;
     private ?array $meta = null;
     private array $queue = [];
+    /** Ranges not written because the sheet protects them. */
+    public array $skipped = [];
     private string $api = 'https://sheets.googleapis.com/v4/spreadsheets/';
     private string $tokenUrl = 'https://oauth2.googleapis.com/token';
 
@@ -138,6 +140,28 @@ final class GoogleSheets implements SheetBackend
         return $this->meta = $out;
     }
 
+    /** Protected ranges and sheets, for the setup page: [['tab','range','warningOnly','editors','description'], ...] */
+    public function protections(): array
+    {
+        $res = $this->http('GET', $this->api . $this->id . '?fields=' .
+            rawurlencode('sheets(properties(title),protectedRanges(description,warningOnly,range,namedRangeId,editors(users,domainUsersCanEdit)))'));
+        $out = [];
+        foreach ($res['sheets'] ?? [] as $s) {
+            foreach ($s['protectedRanges'] ?? [] as $p) {
+                $r = $p['range'] ?? [];
+                $whole = !isset($r['startRowIndex']) && !isset($r['startColumnIndex']) && !isset($r['endRowIndex']) && !isset($r['endColumnIndex']);
+                $a1 = $whole ? 'whole tab' : (isset($r['startColumnIndex']) ? W::colLetter($r['startColumnIndex'] + 1) : 'A') .
+                    (isset($r['startRowIndex']) ? $r['startRowIndex'] + 1 : '') . ':' .
+                    (isset($r['endColumnIndex']) ? W::colLetter($r['endColumnIndex']) : '') . ($r['endRowIndex'] ?? '');
+                if (isset($p['namedRangeId'])) $a1 = 'named range';
+                $out[] = ['tab' => $s['properties']['title'], 'range' => $a1, 'warningOnly' => !empty($p['warningOnly']),
+                    'appCanEdit' => in_array($this->key['client_email'], $p['editors']['users'] ?? [], true),
+                    'description' => $p['description'] ?? ''];
+            }
+        }
+        return $out;
+    }
+
     private function sheetId(string $title): int
     {
         $m = $this->meta();
@@ -188,8 +212,22 @@ final class GoogleSheets implements SheetBackend
         $this->queue = [];
         foreach ($all as $option => $data) {
             foreach (array_chunk($data, 400) as $chunk) {
-                $this->http('POST', $this->api . $this->id . '/values:batchUpdate',
-                    ['valueInputOption' => $option, 'data' => $chunk]);
+                try {
+                    $this->http('POST', $this->api . $this->id . '/values:batchUpdate',
+                        ['valueInputOption' => $option, 'data' => $chunk]);
+                } catch (RuntimeException $e) {
+                    if (stripos($e->getMessage(), 'protected') === false) throw $e;
+                    // Some cells are protected: write the rest one range at a time and note what was skipped.
+                    foreach ($chunk as $item) {
+                        try {
+                            $this->http('POST', $this->api . $this->id . '/values:batchUpdate',
+                                ['valueInputOption' => $option, 'data' => [$item]]);
+                        } catch (RuntimeException $e2) {
+                            if (stripos($e2->getMessage(), 'protected') === false) throw $e2;
+                            $this->skipped[] = $item['range'];
+                        }
+                    }
+                }
             }
         }
     }

@@ -173,7 +173,7 @@ final class Store
                 $allow = [];
                 foreach ($clean as $k => $v) if ($v === '') $allow[$k] = true;
                 $res = (new Sync($this->sb))->project($rec, $allow);
-                $notice = Sync::summary($res);
+                $notice = Sync::summary($res) . $this->protectedNote();
                 if ($notice) $this->logNote($rec, $user, $now, $notice);
             } catch (Throwable $e) {
                 $notice = 'Saved, but the sheet tabs could not be updated: ' . $e->getMessage() . ' (run "Tidy up tabs" on the setup page to fix).';
@@ -183,6 +183,16 @@ final class Store
         } finally {
             $this->unlock();
         }
+    }
+
+    /** Mentions cells the sheet's protection stopped us from writing (and forgets them). */
+    public function protectedNote(): string
+    {
+        if (!($this->sb instanceof GoogleSheets) || !$this->sb->skipped) return '';
+        $list = array_unique($this->sb->skipped);
+        $this->sb->skipped = [];
+        return ' Skipped protected cells: ' . implode(', ', array_slice($list, 0, 6)) . (count($list) > 6 ? ' and ' . (count($list) - 6) . ' more' : '') .
+            '. Give the app\'s service account edit rights in Data > Protect sheets and ranges.';
     }
 
     // ===== HISTORY ==========================================================
@@ -454,7 +464,8 @@ final class Store
                 $dup += $res['duplicatesRemoved'];
             }
             $orphans = $preview ? $sync->orphans($data['records']) : [];
-            return ['ok' => true, 'total' => count($data['records']), 'done' => $offset + count($slice),
+            $skipped = ($this->sb instanceof GoogleSheets) ? array_values(array_unique($this->sb->skipped)) : [];
+            return ['ok' => true, 'skipped' => $skipped, 'total' => count($data['records']), 'done' => $offset + count($slice),
                 'perTab' => $per, 'duplicates' => $dup, 'orphans' => array_slice($orphans, 0, 20), 'orphanCount' => count($orphans)];
         } finally {
             $this->unlock();

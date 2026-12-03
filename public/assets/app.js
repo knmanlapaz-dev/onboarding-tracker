@@ -17,6 +17,7 @@ function toast(msg, err) {
 var API = {
   waBootstrap: function () { return ['GET', 'bootstrap']; },
   waListApplicants: function () { return ['GET', 'list']; },
+  extractColumns: function () { return ['GET', 'extractColumns']; },
   waGetHistory: function (id) { return ['GET', 'history&id=' + encodeURIComponent(id)]; },
   waSaveApplicant: function (id, patch, expectedUpdatedAt, actor) {
     return ['POST', 'save', {id: id, patch: patch, expectedUpdatedAt: expectedUpdatedAt, actor: actor}];
@@ -141,8 +142,10 @@ function render() {
   $('navCountActive').textContent = RECORDS.filter(isActive).length;
   $('navCountDeployed').textContent = RECORDS.filter(function (r) { return r.STAGE === 'DEPLOYED'; }).length;
   $('navCountExit').textContent = RECORDS.filter(isExit).length;
+  $('navCountExtract').textContent = RECORDS.filter(function (r) { return r.STAGE === 'DEPLOYED'; }).length;
   if (VIEW === 'dashboard') renderDashboard();
   else if (VIEW === 'pipeline') renderPipeline();
+  else if (VIEW === 'extract') renderExtract();
   else renderApplicants();
 }
 
@@ -534,4 +537,149 @@ function showDemoBanner() {
   b.className = 'demo-banner';
   b.innerHTML = '<b>Demo mode.</b> These are sample people in a practice copy. Connect your Google Sheet (see DEPLOY.md) to use real data.';
   var main = document.querySelector('main'); main.insertBefore(b, main.firstChild);
+}
+
+// ---------- extract: deployed employees, laid out like the DIRECT EMPLOYEES 2026 tab ----------
+var XCOLS = null, XF = {cut: '', month: '', dept: ''};
+function xCols(done) {
+  if (XCOLS) return done();
+  call('extractColumns', [], function (res) { XCOLS = res.columns; done(); });
+}
+function xVal(r, f) {
+  if (!f) return '';
+  if (f === 'STAGE') return 'DEPLOYED';
+  var v = r[f] == null ? '' : String(r[f]);
+  if (CFG.dateFields.indexOf(f) !== -1 && parseD(v)) return parseD(v).toLocaleDateString('en-US', {month: 'short', day: 'numeric', year: 'numeric'});
+  return v;
+}
+function xRows() {
+  var q = ($('q').value || '').toLowerCase();
+  var list = RECORDS.filter(function (r) {
+    if (r.STAGE !== 'DEPLOYED') return false;
+    if (XF.cut && (r['CUT OFF'] || '(no cut-off)') !== XF.cut) return false;
+    if (XF.month && String(r['HIRING DATE'] || '').slice(0, 7) !== XF.month) return false;
+    if (XF.dept && r.DEPARTMENT !== XF.dept) return false;
+    if (q && [r['FULL NAME'], r.POSITION, r.DEPARTMENT, r['CUT OFF']].join(' ').toLowerCase().indexOf(q) === -1) return false;
+    return true;
+  });
+  // Group by CUT OFF (groups in order of their earliest hiring date), then hiring date, then name.
+  var first = {};
+  list.forEach(function (r) { var k = r['CUT OFF'] || ''; var d = r['HIRING DATE'] || '9999'; if (!(k in first) || d < first[k]) first[k] = d; });
+  list.sort(function (a, b) {
+    var ka = a['CUT OFF'] || '', kb = b['CUT OFF'] || '';
+    if (ka !== kb) { if (!ka) return 1; if (!kb) return -1; return first[ka] < first[kb] ? -1 : first[ka] > first[kb] ? 1 : (ka < kb ? -1 : 1); }
+    var da = a['HIRING DATE'] || '9999', db = b['HIRING DATE'] || '9999';
+    if (da !== db) return da < db ? -1 : 1;
+    return String(a['FULL NAME']).localeCompare(String(b['FULL NAME']));
+  });
+  return list;
+}
+function xGroups(list) {
+  var groups = [];
+  list.forEach(function (r) {
+    var k = r['CUT OFF'] || '';
+    var g = groups[groups.length - 1];
+    if (!g || g.key !== k) groups.push(g = {key: k, rows: []});
+    g.rows.push(r);
+  });
+  return groups;
+}
+function renderExtract() {
+  $('pageTitle').textContent = 'Extract';
+  $('pageSub').textContent = 'Deployed employees, in the same layout as the DIRECT EMPLOYEES 2026 tab';
+  if (!XCOLS) { $('content').innerHTML = '<div class="loading"><div><div class="spinner"></div>Loading columns…</div></div>'; return xCols(render); }
+  var dep = RECORDS.filter(function (r) { return r.STAGE === 'DEPLOYED'; });
+  var uniq = function (fn) { var m = {}; dep.forEach(function (r) { var v = fn(r); if (v) m[v] = 1; }); return Object.keys(m).sort(); };
+  var opt = function (list, v, lbl, fmt) { return '<option value="">' + lbl + '</option>' + list.map(function (x) { return '<option value="' + esc(x) + '"' + (x === v ? ' selected' : '') + '>' + esc(fmt ? fmt(x) : x) + '</option>'; }).join(''); };
+  var monthName = function (m) { var p = m.split('-'); return new Date(+p[0], +p[1] - 1, 1).toLocaleDateString('en-US', {month: 'long', year: 'numeric'}); };
+  var list = xRows();
+  var body = xGroups(list).map(function (g) {
+    return g.rows.map(function (r, i) {
+      return '<tr onclick="openRec(\'' + jsq(r['APPLICANT ID']) + '\')">' + XCOLS.map(function (c, ci) {
+        if (ci === 0) return i === 0 ? '<td class="cut" rowspan="' + g.rows.length + '">' + esc(g.key) + '</td>' : '';
+        return '<td>' + esc(xVal(r, c.field)) + '</td>';
+      }).join('') + '</tr>';
+    }).join('');
+  }).join('');
+  $('content').innerHTML =
+    '<div class="card"><div class="filters">' +
+    '<select onchange="XF.cut=this.value;render()">' + opt(uniq(function (r) { return r['CUT OFF'] || '(no cut-off)'; }), XF.cut, 'All cut-offs') + '</select>' +
+    '<select onchange="XF.month=this.value;render()">' + opt(uniq(function (r) { return String(r['HIRING DATE'] || '').slice(0, 7).match(/^\d{4}-\d{2}$/) ? String(r['HIRING DATE']).slice(0, 7) : ''; }).reverse(), XF.month, 'Any hiring month', monthName) + '</select>' +
+    '<select onchange="XF.dept=this.value;render()">' + opt(uniq(function (r) { return r.DEPARTMENT; }), XF.dept, 'All departments') + '</select>' +
+    ((XF.cut || XF.month || XF.dept || $('q').value) ? '<button class="btn sm ghost" onclick="XF={cut:\'\',month:\'\',dept:\'\'};$(\'q\').value=\'\';render()">Clear filters</button>' : '') +
+    '<span class="count">' + list.length + ' employee' + (list.length === 1 ? '' : 's') + '</span>' +
+    '<button class="btn sm" onclick="xPrint()" ' + (list.length ? '' : 'disabled') + '>🖨 Print / PDF</button>' +
+    '<button class="btn sm primary" onclick="xExcel()" ' + (list.length ? '' : 'disabled') + '>⬇ Download Excel</button></div>' +
+    (list.length ? '<div class="tbl-wrap"><table class="xtbl"><thead><tr>' + XCOLS.map(function (c) { return '<th>' + esc(c.title) + '</th>'; }).join('') + '</tr></thead><tbody>' + body + '</tbody></table></div>'
+      : '<div class="empty-note" style="padding:48px">No deployed employees match these filters.</div>') +
+    '</div>';
+}
+function xTitle() {
+  var parts = ['DIRECT EMPLOYEES'];
+  if (XF.cut) parts.push(XF.cut);
+  if (XF.month) { var p = XF.month.split('-'); parts.push(new Date(+p[0], +p[1] - 1, 1).toLocaleDateString('en-US', {month: 'long', year: 'numeric'}).toUpperCase()); }
+  if (XF.dept) parts.push(XF.dept);
+  return parts.join(' - ');
+}
+function loadScript(src, done) {
+  if (loadScript[src]) return done();
+  var s = document.createElement('script'); s.src = src;
+  s.onload = function () { loadScript[src] = 1; done(); };
+  s.onerror = function () { toast('Could not load the Excel tool. Please reload the page and try again.', true); };
+  document.head.appendChild(s);
+}
+function xExcel() {
+  loadScript('assets/vendor/xlsx.full.min.js', function () {
+    var list = xRows(), groups = xGroups(list);
+    var title = xTitle();
+    var aoa = [[title], ['Extracted ' + new Date().toLocaleDateString('en-US', {month: 'long', day: 'numeric', year: 'numeric'}) + ' · ' + list.length + ' employees'], [],
+      XCOLS.map(function (c) { return c.title; })];
+    var merges = [{s: {r: 0, c: 0}, e: {r: 0, c: XCOLS.length - 1}}, {s: {r: 1, c: 0}, e: {r: 1, c: XCOLS.length - 1}}];
+    groups.forEach(function (g) {
+      var start = aoa.length;
+      g.rows.forEach(function (r, i) {
+        aoa.push(XCOLS.map(function (c, ci) {
+          if (ci === 0) return i === 0 ? g.key : '';
+          var v = r[c.field];
+          if (c.field && CFG.dateFields.indexOf(c.field) !== -1 && parseD(v)) {
+            var p = String(v).split('-');   // Excel date number, independent of the computer's time zone
+            return {t: 'n', v: (Date.UTC(+p[0], +p[1] - 1, +p[2]) - Date.UTC(1899, 11, 30)) / 86400000, z: 'mmm d, yyyy'};
+          }
+          if (/^(BASIC SALARY|ALLOWANCES)$/.test(c.field) && /^[\d,]+(\.\d+)?$/.test(String(v || ''))) return Number(String(v).replace(/,/g, ''));
+          return xVal(r, c.field);
+        }));
+      });
+      if (g.rows.length > 1) merges.push({s: {r: start, c: 0}, e: {r: start + g.rows.length - 1, c: 0}});
+    });
+    var ws = XLSX.utils.aoa_to_sheet(aoa);
+    ws['!merges'] = merges;
+    ws['!cols'] = XCOLS.map(function (c) { return {wch: c.field === 'FULL NAME' ? 32 : c.field === 'EMAIL ADDRESS' ? 28 : /POSITION|DEPARTMENT/.test(c.field) ? 22 : 15}; });
+    ws['!freeze'] = {xSplit: 0, ySplit: 4};
+    var wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'DIRECT EMPLOYEES');
+    XLSX.writeFile(wb, title.replace(/[^\w -]+/g, '').replace(/\s+/g, ' ').trim() + '.xlsx');
+    toast('Excel file downloaded');
+  });
+}
+function xPrint() {
+  var list = xRows();
+  var head = XCOLS.map(function (c) { return '<th>' + esc(c.title) + '</th>'; }).join('');
+  var body = xGroups(list).map(function (g) {
+    return g.rows.map(function (r, i) {
+      return '<tr>' + XCOLS.map(function (c, ci) {
+        if (ci === 0) return i === 0 ? '<td class="cut" rowspan="' + g.rows.length + '">' + esc(g.key) + '</td>' : '';
+        return '<td>' + esc(xVal(r, c.field)) + '</td>';
+      }).join('') + '</tr>';
+    }).join('');
+  }).join('');
+  var w = window.open('', '_blank');
+  if (!w) { toast('Allow pop-ups for this site to print.', true); return; }
+  w.document.write('<!DOCTYPE html><html><head><meta charset="utf-8"><title>' + esc(xTitle()) + '</title><style>' +
+    '@page{size:legal landscape;margin:10mm}body{font:9px Arial,sans-serif;color:#111}h1{font-size:14px;margin:0 0 2px}p{margin:0 0 8px;color:#555}' +
+    'table{border-collapse:collapse;width:100%}th{background:#1f3a5f;color:#fff;font-weight:bold;padding:4px;border:1px solid #94a3b8;text-align:center;-webkit-print-color-adjust:exact;print-color-adjust:exact}' +
+    'td{border:1px solid #cbd5e1;padding:3px 4px;vertical-align:middle}td.cut{font-weight:bold;text-align:center;background:#eef2ff;-webkit-print-color-adjust:exact;print-color-adjust:exact}tr{page-break-inside:avoid}' +
+    '</style></head><body><h1>' + esc(xTitle()) + '</h1><p>Extracted ' + esc(new Date().toLocaleDateString('en-US', {month: 'long', day: 'numeric', year: 'numeric'})) + ' · ' + list.length + ' employees</p>' +
+    '<table><thead><tr>' + head + '</tr></thead><tbody>' + body + '</tbody></table></body></html>');
+  w.document.close();
+  setTimeout(function () { w.focus(); w.print(); }, 300);
 }

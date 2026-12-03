@@ -223,3 +223,10 @@
   }
 
   .demo-banner { background: #fef3c7; color: #92400e; border-bottom: 1px solid #fde68a; padding: 8px 28px; font-size: 13px; }
+
+  table.xtbl { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+  .xtbl th { background: #1f3a5f; color: #fff; font-weight: 600; font-size: 11.5px; padding: 9px 10px; border: 1px solid #2b4a73; white-space: nowrap; text-align: center; position: sticky; top: 0; }
+  .xtbl td { padding: 8px 10px; border: 1px solid var(--line); white-space: nowrap; }
+  .xtbl td.cut { background: #eef2ff; color: #3730a3; font-weight: 700; text-align: center; vertical-align: middle; white-space: normal; min-width: 90px; }
+  .xtbl tbody tr { cursor: pointer; }
+  .xtbl tbody tr:hover td:not(.cut) { background: #f8fafc; }

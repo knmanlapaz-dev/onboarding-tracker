@@ -8,10 +8,10 @@ require __DIR__ . '/../src/bootstrap.php';
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     same_origin_or_die();
     $in = json_in();
-    $key = Config::env('SETUP_KEY');
+    $key = trim(Config::env('SETUP_KEY'));
     if (!app_demo()) {
         if ($key === '') json_out(['ok' => false, 'error' => 'Set the SETUP_KEY environment variable on your host first (any long password), then reload.'], 403);
-        if (!hash_equals($key, (string) ($in['key'] ?? ''))) { usleep(800000); json_out(['ok' => false, 'error' => 'Wrong setup key.'], 403); }
+        if (!hash_equals($key, trim((string) ($in['key'] ?? '')))) { usleep(800000); json_out(['ok' => false, 'error' => 'Wrong setup key.'], 403); }
     }
     @set_time_limit(300);
     try {
@@ -26,7 +26,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 json_out(['ok' => true, 'demo' => app_demo(),
                     'account' => $sb instanceof GoogleSheets ? $sb->serviceAccountEmail() : 'demo',
                     'sheetUrl' => $sb->url(), 'tabs' => $tabs, 'applicants' => $count,
-                    'hasHistory' => isset($meta[Config::HISTORY])]);
+                    'hasHistory' => isset($meta[Config::HISTORY]),
+                    'protections' => $sb instanceof GoogleSheets ? $sb->protections() : []]);
             case 'import':
                 json_out($store->import(!empty($in['preview'])));
             case 'tidy':
@@ -117,7 +118,16 @@ function status() {
     lines.push('Spreadsheet: ' + d.sheetUrl);
     Object.keys(d.tabs).forEach(function (t) { lines.push((d.tabs[t] ? '✓ ' : '✗ missing: ') + t); });
     lines.push(d.applicants === null ? 'APPLICANTS tab: not created yet (step 2 creates it)' : 'APPLICANTS: ' + d.applicants + ' people');
-    show('out1', lines.join('\n'));
+    var blocking = (d.protections || []).filter(function (p) { return !p.warningOnly && !p.appCanEdit; });
+    if (blocking.length) {
+      lines.push('');
+      lines.push('⚠ ' + blocking.length + ' protected range(s) the app cannot edit:');
+      blocking.forEach(function (p) { lines.push('  ' + p.tab + ' > ' + p.range + (p.description ? ' (' + p.description + ')' : '')); });
+      lines.push('Fix: Data > Protect sheets and ranges, open each one and remove it, or add ' + d.account + ' as an editor.');
+    } else if (!d.demo) {
+      lines.push('No protected ranges block the app.');
+    }
+    show('out1', lines.join('\n'), blocking.length ? 'warn' : '');
   }).catch(function (e) { show('out1', e.message, 'bad'); }).finally(function () { busy(false); });
 }
 function imp(preview) {
@@ -153,8 +163,12 @@ function tidy(preview) {
         a.added += d.perTab[t].added; a.updated += d.perTab[t].updated; a.removed += d.perTab[t].removed;
       });
       total.duplicates += d.duplicates;
+      total.skipped = (total.skipped || []).concat(d.skipped || []);
       if (d.done < d.total) return step(d.done);
-      show('out3', 'DONE for ' + d.total + ' applicants\n' + fmtTidy(total, false), 'ok');
+      var sk = total.skipped || [];
+      show('out3', 'DONE for ' + d.total + ' applicants\n' + fmtTidy(total, false) +
+        (sk.length ? '\n\nProtected cells skipped (' + sk.length + '): ' + sk.slice(0, 10).join(', ') +
+          '\nTo let the app write these, add the service account as an editor in Data > Protect sheets and ranges, then run Tidy up again.' : ''), sk.length ? 'warn' : 'ok');
       busy(false);
     }).catch(function (e) { show('out3', 'Stopped at ' + offset + ': ' + e.message + '\nClick "Tidy up now" again to continue (it is safe to repeat).', 'bad'); busy(false); });
   })(0);
