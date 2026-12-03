@@ -30,6 +30,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'protections' => $sb instanceof GoogleSheets ? $sb->protections() : []]);
             case 'import':
                 json_out($store->import(!empty($in['preview'])));
+            case 'cutoffs':
+                json_out($store->fixData(!empty($in['preview'])));
             case 'tidy':
                 $preview = !empty($in['preview']);
                 json_out($store->tidy($preview, max(0, (int) ($in['offset'] ?? 0)), $preview ? 1000000 : 15));
@@ -93,6 +95,13 @@ header('Referrer-Policy: no-referrer');
   </div>
 
   <div class="card">
+    <h2><span class="num">2b</span>Fix cut-offs and stages</h2>
+    <p>Sets each person's CUT OFF from their hiring date: the 8th to the 22nd (e.g. <b>November 8-22</b>), or the 23rd to the 7th of the next month (e.g. <b>November 23-December 7</b>). Also fixes stages that aren't real stages (for example a department typed in the status column): they become For requirements. Changes APPLICANTS only; run step 3 afterwards to copy the cut-offs to the tabs. New and edited people get their cut-off automatically.</p>
+    <button onclick="cut(true)">Preview</button><button class="primary" onclick="cut(false)">Fix now</button>
+    <pre id="out2b"></pre>
+  </div>
+
+  <div class="card">
     <h2><span class="num">3</span>Tidy up the tabs</h2>
     <p>Puts each person in exactly the tabs their stage belongs to (one row each), moves rows that are in the wrong tab and removes duplicate rows. <b>Make a copy of the spreadsheet first</b> (File &gt; Make a copy). Preview changes nothing.</p>
     <button onclick="tidy(true)">Preview</button><button class="primary" onclick="tidy(false)">Tidy up now</button>
@@ -137,9 +146,20 @@ function imp(preview) {
     show('out2', (preview ? 'PREVIEW (nothing changed)\n' : 'DONE\n') + d.message);
   }).catch(function (e) { show('out2', e.message, 'bad'); }).finally(function () { busy(false); });
 }
+function cut(preview) {
+  if (!preview && !confirm('Fix cut-offs and stages in APPLICANTS now?')) return;
+  busy(true); show('out2b', 'Working…');
+  post({action: 'cutoffs', preview: preview}).then(function (d) {
+    show('out2b', (preview ? 'PREVIEW (nothing changed)\n' : 'DONE\n') +
+      'Cut-offs ' + (preview ? 'to fix' : 'fixed') + ': ' + d.cutoffs + '\nStages ' + (preview ? 'to fix' : 'fixed') + ': ' + d.stages +
+      (d.examples.length ? '\nFor example:\n  ' + d.examples.join('\n  ') : '') +
+      (d.noHiringDate ? '\n' + d.noHiringDate + ' people have no hiring date, so their cut-off stays blank.' : '') +
+      (preview ? '' : '\n\nNow run step 3 (Tidy up) to copy the changes to the tabs.'), preview ? '' : 'ok');
+  }).catch(function (e) { show('out2b', e.message, 'bad'); }).finally(function () { busy(false); });
+}
 function fmtTidy(d, preview) {
   var lines = [];
-  Object.keys(d.perTab).forEach(function (t) { var p = d.perTab[t]; lines.push(t + ': ' + p.added + ' to add, ' + p.updated + ' to update, ' + p.removed + ' to remove'); });
+  Object.keys(d.perTab).forEach(function (t) { var p = d.perTab[t]; lines.push(t + ': ' + p.added + ' to add, ' + p.updated + ' to update, ' + p.removed + ' to remove' + (p.moved ? ', ' + p.moved + ' to move to the right cut-off group' : '')); });
   lines.push('Duplicate rows ' + (preview ? 'to remove' : 'removed') + ': ' + d.duplicates);
   if (d.orphanCount) lines.push('Rows not in APPLICANTS (left as they are): ' + d.orphanCount + '\n  ' + d.orphans.slice(0, 8).join('\n  '));
   return lines.join('\n');
@@ -159,8 +179,8 @@ function tidy(preview) {
     show('out3', 'Tidying… ' + offset + ' done. Keep this page open.');
     post({action: 'tidy', preview: false, offset: offset}).then(function (d) {
       Object.keys(d.perTab).forEach(function (t) {
-        var a = total.perTab[t] || (total.perTab[t] = {added: 0, updated: 0, removed: 0});
-        a.added += d.perTab[t].added; a.updated += d.perTab[t].updated; a.removed += d.perTab[t].removed;
+        var a = total.perTab[t] || (total.perTab[t] = {added: 0, updated: 0, removed: 0, moved: 0});
+        a.added += d.perTab[t].added; a.updated += d.perTab[t].updated; a.removed += d.perTab[t].removed; a.moved += d.perTab[t].moved || 0;
       });
       total.duplicates += d.duplicates;
       total.skipped = (total.skipped || []).concat(d.skipped || []);

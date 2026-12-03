@@ -78,8 +78,16 @@ final class Store
     }
 
     /** Sets REQUIREMENTS STATUS and MISSING REQUIREMENTS from the checklist. */
+    /** CUT OFF always follows the hiring date (8-22 / 23-7 periods). Blank or unreadable dates leave it as it is. */
+    public static function computeCutOff(array &$rec): void
+    {
+        $c = W::cutOffFor((string) ($rec['HIRING DATE'] ?? ''));
+        if ($c !== '') $rec['CUT OFF'] = $c;
+    }
+
     public static function computeRequirements(array &$rec, bool $keepImportedStatus = false): void
     {
+        self::computeCutOff($rec);
         $missing = [];
         $any = false;
         foreach (Config::REQUIREMENTS as $q) {
@@ -445,6 +453,53 @@ final class Store
     }
 
     /**
+     * Data clean-up in APPLICANTS (run Tidy up afterwards to copy it to the tabs):
+     *  - CUT OFF set from the hiring date (8-22 / 23-7 periods);
+     *  - a STAGE that is not a real stage (e.g. a department typed in the status column) becomes
+     *    the stage it names, or FOR REQUIREMENTS if it names none.
+     * preview=true: counts only.
+     */
+    public function fixData(bool $preview): array
+    {
+        $this->lock();
+        try {
+            $data = $this->readAll();
+            $cols = ['CUT OFF' => array_search('CUT OFF', $data['headers'], true), 'STAGE' => array_search('STAGE', $data['headers'], true)];
+            foreach ($cols as $k => $c) if ($c === false) throw new RuntimeException('APPLICANTS has no ' . $k . ' column.');
+            $changes = []; $noDate = 0; $ex = ['CUT OFF' => [], 'STAGE' => []]; $count = ['CUT OFF' => 0, 'STAGE' => 0];
+            foreach ($data['records'] as $i => $rec) {
+                $want = W::cutOffFor((string) ($rec['HIRING DATE'] ?? ''));
+                if ($want === '') { if (($rec['CUT OFF'] ?? '') === '') $noDate++; }
+                elseif (($rec['CUT OFF'] ?? '') !== $want) $changes[] = [$i, 'CUT OFF', $rec['CUT OFF'] ?? '', $want];
+                $st = (string) ($rec['STAGE'] ?? '');
+                if (!in_array($st, Config::STAGES, true)) {
+                    $n = W::normalizeStage($st);
+                    $changes[] = [$i, 'STAGE', $st, in_array($n, Config::STAGES, true) ? $n : Config::STAGES[0]];
+                }
+            }
+            foreach ($changes as [$i, $f, $old, $new]) {
+                $count[$f]++;
+                if (count($ex[$f]) < 4) $ex[$f][] = $data['records'][$i]['FULL NAME'] . ': ' . ($old ?: '(blank)') . ' → ' . $new;
+            }
+            if (!$preview && $changes) {
+                $now = new DateTimeImmutable('now');
+                $hist = [];
+                foreach ($changes as [$i, $f, $old, $new]) {
+                    $rec = $data['records'][$i];
+                    $this->sb->write(Config::MASTER, $data['rowNumbers'][$i], $cols[$f] + 1, [$new], true);
+                    $hist[] = $this->histRow($now, 'data fix', $rec['APPLICANT ID'], $rec['FULL NAME'], $f === 'STAGE' ? 'STAGE' : 'UPDATE', $f, ($old ?: '(blank)') . ' → ' . $new);
+                }
+                $this->sb->flush();
+                if (isset($this->sb->meta()[Config::HISTORY])) foreach (array_chunk($hist, 500) as $chunk) $this->sb->append(Config::HISTORY, $chunk);
+            }
+            return ['ok' => true, 'cutoffs' => $count['CUT OFF'], 'stages' => $count['STAGE'], 'noHiringDate' => $noDate,
+                'examples' => array_merge($ex['CUT OFF'], $ex['STAGE'])];
+        } finally {
+            $this->unlock();
+        }
+    }
+
+    /**
      * Makes the tabs match APPLICANTS for records [offset, offset+limit).
      * preview=true goes through everyone and changes nothing.
      */
@@ -455,12 +510,12 @@ final class Store
             $data = $this->readAll();
             $sync = new Sync($this->sb, $preview);
             $per = [];
-            foreach (Sync::specs() as $s) $per[$s['name']] = ['added' => 0, 'updated' => 0, 'removed' => 0];
+            foreach (Sync::specs() as $s) $per[$s['name']] = ['added' => 0, 'updated' => 0, 'removed' => 0, 'moved' => 0];
             $dup = 0;
             $slice = array_slice($data['records'], $offset, $limit);
             foreach ($slice as $rec) {
                 $res = $sync->project($rec, null);
-                foreach (['added', 'updated', 'removed'] as $k) foreach ($res[$k] as $t) $per[$t][$k]++;
+                foreach (['added', 'updated', 'removed', 'moved'] as $k) foreach ($res[$k] as $t) $per[$t][$k]++;
                 $dup += $res['duplicatesRemoved'];
             }
             $orphans = $preview ? $sync->orphans($data['records']) : [];

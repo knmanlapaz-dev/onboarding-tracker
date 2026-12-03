@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Onboarding Tracker</title>
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/app.css?v=2">
+
+</head>
+<body>
+<div class="app" id="app">
+  <aside>
+    <div class="brand">
+      <div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M19 8v6M22 11h-6"/></svg></div>
+      <div><b id="brandTitle">Onboarding</b><span>New hire tracker</span></div>
+    </div>
+    <nav id="nav">
+      <a data-view="dashboard" class="on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>Dashboard</a>
+      <a data-view="applicants"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>Applicants<span class="count" id="navCountAll"></span></a>
+      <a data-view="pipeline"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="5" height="18" rx="1.5"/><rect x="10" y="3" width="5" height="12" rx="1.5"/><rect x="17" y="3" width="4" height="8" rx="1.5"/></svg>Pipeline</a>
+      <a data-view="extract"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h8M8 9h2"/></svg>Extract<span class="count" id="navCountExtract"></span></a>
+    </nav>
+    <div class="nav-label">Quick views</div>
+    <nav id="nav2">
+      <a data-quick="ACTIVE"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>In progress<span class="count" id="navCountActive"></span></a>
+      <a data-quick="DEPLOYED"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 6 9 17l-5-5"/></svg>Deployed<span class="count" id="navCountDeployed"></span></a>
+      <a data-quick="EXIT"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="m15 9-6 6M9 9l6 6"/></svg>Withdrawn<span class="count" id="navCountExit"></span></a>
+    </nav>
+    <div class="side-foot">
+      <div style="margin-bottom:8px"><span class="sync-dot" id="syncDot"></span><span id="syncText">Synced with Google Sheets</span></div>
+      <a id="sheetLink" href="#" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:14px;height:14px"><path d="M14 3h7v7M10 14 21 3M21 14v7H3V3h7"/></svg>Open the Google Sheet</a>
+    </div>
+  </aside>
+
+  <main id="main">
+    <div class="topbar">
+      <div>
+        <h1 id="pageTitle">Dashboard</h1>
+        <div class="sub" id="pageSub"></div>
+      </div>
+      <div class="grow"></div>
+      <label class="search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg><input id="q" placeholder="Search name, position, department…" autocomplete="off"></label>
+      <button class="me" id="meBtn" onclick="askName()" title="Shown in the change history"><span class="avatar" id="meAv" style="width:28px;height:28px;font-size:11px;background:#64748b">?</span><span id="meName">Set your name</span></button>
+      <button class="btn primary" onclick="openNew()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 5v14M5 12h14"/></svg>Add applicant</button>
+    </div>
+    <div class="content" id="content"><div class="loading"><div><div class="spinner"></div>Loading applicants…</div></div></div>
+  </main>
+</div>
+
+<div id="panelWrap">
+  <div class="shade" onclick="closePanel()"></div>
+  <div class="panel" id="panel">
+    <div class="p-head" id="pHead"></div>
+    <div class="p-body" id="pBody"></div>
+    <div class="p-foot">
+      <span class="msg" id="pMsg"></span>
+      <button class="btn" onclick="closePanel()">Close</button>
+      <button class="btn primary" id="saveBtn" onclick="saveDraft()">Save changes</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="exitModal">
+  <div class="dialog">
+    <h3>Take <span id="exitName"></span> out of the pipeline</h3>
+    <p>They'll move to the WITHDRAW tab in your sheet. You can bring them back later.</p>
+    <div class="seg3" id="exitSeg"></div>
+    <div class="f"><label>Reason</label><textarea id="exitReason" placeholder="e.g. Accepted another offer"></textarea></div>
+    <div class="acts"><button class="btn" onclick="closeModal('exitModal')">Cancel</button><button class="btn primary" style="background:var(--bad);border-color:var(--bad)" onclick="confirmExit()">Confirm</button></div>
+  </div>
+</div>
+
+<div class="modal" id="nameModal">
+  <form class="dialog" onsubmit="saveName(event)">
+    <h3>What's your name?</h3>
+    <p>It's shown in the change history so the team knows who updated what. It's remembered on this device only.</p>
+    <div class="f"><input id="nameInput" list="nameList" placeholder="e.g. Ren Mabras" maxlength="60" autocomplete="name"><datalist id="nameList"></datalist></div>
+    <div class="acts"><button class="btn" type="button" onclick="closeModal('nameModal')">Skip</button><button class="btn primary">Continue</button></div>
+  </form>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script src="assets/app.js?v=3"></script>
+
+</body>
+</html>
