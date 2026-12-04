@@ -37,6 +37,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 json_out($store->tidy($preview, max(0, (int) ($in['offset'] ?? 0)), $preview ? 1000000 : 15));
             case 'layout':
                 json_out($store->fixLayout());
+            case 'emails':
+                json_out($store->repairEmails(!empty($in['preview'])));
             case 'clean':
                 json_out($store->cleanEmptyRows(!empty($in['preview']), false));
             case 'merge':
@@ -136,6 +138,14 @@ header('Referrer-Policy: no-referrer');
     <button class="primary" onclick="clean(false)">Clear now</button>
     <pre id="out6"></pre>
   </div>
+
+  <div class="card">
+    <h2><span class="num">7</span>Repair the EMAIL ADDRESS column</h2>
+    <p>Finds RECRUITMENT rows where EMAIL ADDRESS holds a status (for example "FOR REQUIREMENTS") instead of an email. The real email is looked up in ONBOARDING, COMPLETE REQUIREMENTS, DIRECT EMPLOYEES 2026, WITHDRAW and the system's records (only read, never changed) and put back. When none is found the cell is emptied so the encoder can type it. If APPLICATION STATUS is blank, the status is moved there.</p>
+    <button onclick="emails(true)">Preview</button>
+    <button class="primary" onclick="emails(false)">Repair now</button>
+    <pre id="out7"></pre>
+  </div>
 </div>
 <script>
 function $(id) { return document.getElementById(id); }
@@ -199,6 +209,15 @@ function arrange() {
     var r = d.RECRUITMENT || {};
     show('out4', typeof r === 'string' ? r : 'Done: ' + (r.rows || 0) + ' rows in ' + (r.groups || 0) + ' cut-off groups.', typeof r === 'string' ? 'bad' : 'ok');
   }).catch(function (e) { show('out4', e.message, 'bad'); });
+}
+function emails(preview) {
+  if (!preview && !confirm('Repair the EMAIL ADDRESS cells now?')) return;
+  busy(true); show('out7', 'Working…');
+  post({action: 'emails', preview: preview}).then(function (d) {
+    var lines = d.rows.map(function (r) { return 'Row ' + r.row + '  ' + r.name + ':  "' + r.was + '" -> ' + (r.email || '(empty, type it in)') + (r.found > 1 ? '  [' + r.found + ' different emails found, left empty]' : '') + (r.stageMoved ? '  + APPLICATION STATUS ' + r.stageMoved : ''); });
+    var got = d.rows.filter(function (r) { return r.email; }).length;
+    show('out7', (preview ? 'PREVIEW (nothing changed)\n' : 'DONE\n') + (d.rows.length ? lines.join('\n') + '\n\n' + got + ' of ' + d.rows.length + (preview ? ' emails can be restored.' : ' emails restored.') : 'No status words found in the EMAIL ADDRESS column.'), preview ? '' : 'ok');
+  }).catch(function (e) { show('out7', e.message, 'bad'); }).finally(function () { busy(false); });
 }
 function clean(preview) {
   if (!preview && !confirm('Clear the leftover status cells now?')) return;

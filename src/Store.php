@@ -921,6 +921,65 @@ final class Store
         return ['ok' => true, 'rows' => $found];
     }
 
+    /**
+     * One-time repair (person's request, 2026-12-04): RECRUITMENT rows whose EMAIL ADDRESS holds a status
+     * ("FOR REQUIREMENTS"...) instead of an email. Looks the person up in the other tabs and APPLICANTS (read only)
+     * and puts the real email back when exactly one is found; otherwise empties the cell. If APPLICATION STATUS is
+     * blank, the status found in the email cell is moved there.
+     */
+    public function repairEmails(bool $preview): array
+    {
+        $saved = Sync::$syncTabs;
+        Sync::$syncTabs = array_keys(Config::TAB_RULES);   // read the other tabs too (nothing is written to them)
+        try {
+            $reader = new Sync($this->sb, true);
+            $meta = $this->sb->meta();
+            $specs = [];
+            foreach (['RECRUITMENT', 'ONBOARDING', 'COMPLETE REQUIREMENTS', 'DIRECT EMPLOYEES 2026', 'WITHDRAW'] as $t) {
+                if (!isset($meta[$t])) continue;
+                $vals = $reader->tabValues($t) ?? [];
+                foreach (Sync::specs() as $sp) if ($sp['name'] === $t) $specs[$t] = [$sp, $vals];
+            }
+        } finally {
+            Sync::$syncTabs = $saved;
+        }
+        if (!isset($specs['RECRUITMENT'])) return ['ok' => true, 'rows' => []];
+        $emails = [];
+        $add = function ($name, $email) use (&$emails) {
+            $e = strtolower(trim((string) $email));
+            if (!preg_match('/^[^@\s]+@[^@\s]+\.[^@\s]+$/', $e) || trim((string) $name) === '') return;
+            $emails[W::looseKey($name, '')][$e] = true;
+        };
+        foreach ($this->readAll()['records'] as $r) $add($r['FULL NAME'] ?? '', $r['EMAIL ADDRESS'] ?? '');
+        foreach ($specs as $t => [$sp, $vals]) {
+            $ec = array_search('EMAIL ADDRESS', $sp['fields'], true);
+            if (!$ec) continue;
+            foreach ($vals as $v) $add($v[$sp['nameCol'] - 1] ?? '', $v[$ec - 1] ?? '');
+        }
+        [$sp, $vals] = $specs['RECRUITMENT'];
+        $ec = array_search('EMAIL ADDRESS', $sp['fields'], true);
+        $sc = array_search('STAGE', $sp['fields'], true);
+        $out = [];
+        foreach ($vals as $i => $v) {
+            $name = trim((string) ($v[$sp['nameCol'] - 1] ?? ''));
+            $cur = trim((string) ($v[$ec - 1] ?? ''));
+            if ($name === '' || $cur === '' || str_contains($cur, '@')) continue;
+            $st = W::normalizeStage($cur);
+            if ($st === '' || !in_array($st, Config::STAGES, true)) continue;   // only status words in the email cell
+            $cands = array_keys($emails[W::looseKey($name, '')] ?? []);
+            $new = count($cands) === 1 ? $cands[0] : '';
+            $row = $sp['first'] + $i;
+            $moveStage = $sc && trim((string) ($v[$sc - 1] ?? '')) === '';
+            $out[] = ['row' => $row, 'name' => $name, 'was' => $cur, 'email' => $new, 'found' => count($cands), 'stageMoved' => $moveStage ? $st : ''];
+            if (!$preview) {
+                $this->sb->write('RECRUITMENT', $row, $ec, [$new]);
+                if ($moveStage) $this->sb->write('RECRUITMENT', $row, $sc, [$st]);
+            }
+        }
+        if (!$preview && $out) $this->sb->flush();
+        return ['ok' => true, 'rows' => $out];
+    }
+
     public function maybeArrange(array $pull, int $quietMinutes = 10): array
     {
         if (!Config::AUTO_ARRANGE) return ['arranged' => false];
