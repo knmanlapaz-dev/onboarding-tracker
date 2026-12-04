@@ -37,6 +37,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 json_out($store->tidy($preview, max(0, (int) ($in['offset'] ?? 0)), $preview ? 1000000 : 15));
             case 'layout':
                 json_out($store->fixLayout());
+            case 'merge':
+                json_out($store->mergeDuplicates(!empty($in['preview'])));
             default:
                 json_out(['ok' => false, 'error' => 'Unknown action'], 400);
         }
@@ -116,6 +118,14 @@ header('Referrer-Policy: no-referrer');
     <button class="primary" onclick="arrange()">Arrange now</button>
     <pre id="out4"></pre>
   </div>
+
+  <div class="card">
+    <h2><span class="num">5</span>Merge duplicate applicants</h2>
+    <p>Finds people saved twice in APPLICANTS (same name in any order, for example "Bojos, Ma. Doella" and "Ma. Doella Bojos", and the same hiring date). Keeps the older record, fills its empty fields from the newer one and removes the newer one from APPLICANTS. Rows in the other tabs are not deleted; remove any extra row yourself.</p>
+    <button onclick="merge(true)">Preview</button>
+    <button class="primary" onclick="merge(false)">Merge now</button>
+    <pre id="out5"></pre>
+  </div>
 </div>
 <script>
 function $(id) { return document.getElementById(id); }
@@ -179,6 +189,13 @@ function arrange() {
     var r = d.RECRUITMENT || {};
     show('out4', typeof r === 'string' ? r : 'Done: ' + (r.rows || 0) + ' rows in ' + (r.groups || 0) + ' cut-off groups.', typeof r === 'string' ? 'bad' : 'ok');
   }).catch(function (e) { show('out4', e.message, 'bad'); });
+}
+function merge(preview) {
+  if (!preview && !confirm('Merge the duplicates now?')) return;
+  busy(true); show('out5', 'Working…');
+  post({action: 'merge', preview: preview}).then(function (d) {
+    show('out5', (preview ? 'PREVIEW (nothing changed)\n' : 'DONE\n') + (d.count ? d.merged.join('\n') : 'No duplicates found.'), preview ? '' : 'ok');
+  }).catch(function (e) { show('out5', e.message, 'bad'); }).finally(function () { busy(false); });
 }
 function tidy(preview) {
   if (!preview && !confirm('Tidy up the tabs now? Make sure you have a backup copy of the spreadsheet.')) return;

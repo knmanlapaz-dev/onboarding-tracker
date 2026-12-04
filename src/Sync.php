@@ -506,7 +506,9 @@ final class Sync
                 }
                 if ($rows) {
                     if ($this->writeRow($st, $rows[0], $rec, false, $allowBlank)) $res['updated'][] = $spec['name'];
-                    $extras = Config::COPY_ONLY ? [] : array_slice($rows, 1);   // copy only: never delete, even duplicates
+                    // copy only: never delete, even duplicates, but keep every copy the same so one stale row can't undo an edit
+                    if (Config::COPY_ONLY) foreach (array_slice($rows, 1) as $i) $this->writeRow($st, $i, $rec, false, $allowBlank);
+                    $extras = Config::COPY_ONLY ? [] : array_slice($rows, 1);
                     rsort($extras);
                     foreach ($extras as $i) $this->removeRow($st, $i);
                     $res['duplicatesRemoved'] += count($extras);

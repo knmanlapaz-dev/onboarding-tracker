@@ -117,6 +117,14 @@ final class W
         return preg_replace('/[^a-z]/', '', strtolower((string) $name)) . '|' . (string) $date;
     }
 
+    // Same person whatever the name order: "Bojos, Ma. Doella" and "Ma. Doella Bojos" give the same key.
+    public static function looseKey($name, $date): string
+    {
+        $t = preg_split('/[^a-z]+/', strtolower((string) $name), -1, PREG_SPLIT_NO_EMPTY);
+        sort($t);
+        return implode('', $t) . '|' . (string) $date;
+    }
+
     public static function normalizeStage($value): string
     {
         $s = strtoupper(trim((string) $value));

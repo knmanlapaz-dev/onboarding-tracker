@@ -309,19 +309,30 @@ final class Store
         try {
             $data = $this->readAll();
             $sync = new Sync($this->sb);
-            $rows = $sync->tabValues('RECRUITMENT') ?? [];
-            foreach (Sync::specs() as $sp) if ($sp['name'] === 'RECRUITMENT') $spec = $sp;   // columns as the tab's header shows them
             $badRows = 0; $needLayout = false;
-            $byId = []; $byKey = [];
+            $byId = []; $byKey = []; $byLoose = []; $byEmail = [];
             foreach ($data['records'] as $i => $r) {
                 $byId[$r['APPLICANT ID']] = $i;
                 foreach (W::otherIds($r) as $x) $byId[$x] = $i;
                 $byKey[W::nameKey($r['FULL NAME'] ?? '', $r['HIRING DATE'] ?? '')][] = $i;
+                $byLoose[W::looseKey($r['FULL NAME'] ?? '', $r['HIRING DATE'] ?? '')][] = $i;
+                $e = strtolower(trim((string) ($r['EMAIL ADDRESS'] ?? '')));
+                if (str_contains($e, '@')) $byEmail[$e . '|' . ($r['HIRING DATE'] ?? '')][] = $i;
             }
             $skipFields = ['CUT OFF', 'REQUIREMENTS STATUS', 'MISSING REQUIREMENTS'];
             $now = new DateTimeImmutable('now');
-            $who = 'sheet edit (RECRUITMENT)';
-            $created = 0; $updated = 0; $notes = [];
+            $created = 0; $updated = 0; $notes = []; $recRows = [];
+            $orig = $data['records'];
+            // RECRUITMENT: new rows become applicants. ONBOARDING: edits to people already in the system (e.g. ASSIGNED TO,
+            // requirements) are brought in too; it never creates anyone.
+            foreach ([['RECRUITMENT', true], ['ONBOARDING', false]] as [$tabName, $canCreate]) {
+            if (!isset($this->sb->meta()[$tabName])) continue;
+            $rows = $sync->tabValues($tabName) ?? [];
+            $spec = null;
+            foreach (Sync::specs() as $sp) if ($sp['name'] === $tabName) $spec = $sp;   // columns as the tab's header shows them
+            if (!$spec) continue;
+            if ($tabName === 'RECRUITMENT') $recRows = $rows;
+            $who = 'sheet edit (' . $tabName . ')';
             foreach ($rows as $row) {
                 if ($created + $updated >= $max) break;
                 $name = trim((string) ($row[$spec['nameCol'] - 1] ?? ''));
@@ -332,24 +343,34 @@ final class Store
                 $idx = ($rowId !== '' && isset($byId[$rowId])) ? $byId[$rowId] : null;
                 if ($idx === null && $rowId === '') {
                     $hits = $byKey[W::nameKey($name, $m['HIRING DATE'] ?? '')] ?? [];
+                    // Same person typed with the name in another order, or with the same email and hiring date
+                    if (!$hits) $hits = $byLoose[W::looseKey($name, $m['HIRING DATE'] ?? '')] ?? [];
+                    $e = strtolower(trim((string) ($m['EMAIL ADDRESS'] ?? '')));
+                    if (!$hits && str_contains($e, '@') && ($m['HIRING DATE'] ?? '') !== '') $hits = $byEmail[$e . '|' . $m['HIRING DATE']] ?? [];
                     if (count($hits) === 1) $idx = $hits[0];
                 }
+                if ($idx === null && !$canCreate) continue;
                 if ($idx !== null) {
                     $rec = $data['records'][$idx];
                     $before = $rec;
                     $changed = false;
                     foreach ($spec['fields'] as $f) {
                         if (in_array($f, $skipFields, true)) continue;
+                        if ($f === 'FULL NAME' && $rowId === '') continue;   // matched by name/email: keep the name already in the system
                         $v = (string) ($m[$f] ?? '');
                         if ($v === '') continue;
                         if ($f === 'STAGE' && !in_array($v, Config::STAGES, true)) continue;
                         if (in_array($f, Config::DATE_FIELDS, true) && !preg_match('/^\d{4}-\d{2}-\d{2}$/', $v)) continue;
+                        if (in_array($f, Config::REQUIREMENTS, true) && !in_array($v, Config::REQUIREMENT_VALUES, true)) continue;
                         if (Sync::same($v, $rec[$f] ?? '')) continue;
+                        // Only cells that were changed in the sheet count. A row still showing the value the system had
+                        // before this pull (another copy of the person, or the other tab) must not undo a fresh edit.
+                        if (isset($orig[$idx]) && Sync::same($v, $orig[$idx][$f] ?? '')) continue;
                         $rec[$f] = $v;
                         $changed = true;
                     }
                     if (!$changed && $rowId !== '') continue;
-                    if (in_array($rec['STAGE'], Config::EXIT_STAGES, true) && trim((string) ($rec['EXIT REASON'] ?? '')) === '') $rec['EXIT REASON'] = 'Set in RECRUITMENT tab';
+                    if (in_array($rec['STAGE'], Config::EXIT_STAGES, true) && trim((string) ($rec['EXIT REASON'] ?? '')) === '') $rec['EXIT REASON'] = 'Set in ' . $tabName . ' tab';
                     self::computeRequirements($rec, true);
                     if ($changed) {
                         $rec['UPDATED AT'] = W::iso($now);
@@ -382,6 +403,7 @@ final class Store
                     $i = count($data['records']) - 1;
                     $byId[$rec['APPLICANT ID']] = $i;
                     $byKey[W::nameKey($rec['FULL NAME'], $rec['HIRING DATE'])][] = $i;
+                    $byLoose[W::looseKey($rec['FULL NAME'], $rec['HIRING DATE'])][] = $i;
                     $this->logChanges($rec['APPLICANT ID'], $rec['FULL NAME'], [], $rec, $who, $now, 'CREATE');
                     $res = $sync->project($rec, []);
                     if (array_intersect($res['added'], ['RECRUITMENT', 'DIRECT EMPLOYEES 2026'])) $needLayout = true;
@@ -390,8 +412,9 @@ final class Store
                     $created++;
                 }
             }
+            }
             $this->sb->flush();
-            $hash = md5(json_encode($rows));
+            $hash = md5(json_encode($recRows));
             $needs = false;
             try { $needs = $sync->needsArrange('RECRUITMENT'); } catch (Throwable $e) {}
             return ['created' => $created, 'updated' => $updated, 'skippedRows' => $badRows, 'hash' => $hash, 'needsArrange' => $needs];
@@ -709,6 +732,56 @@ final class Store
      * Tidies RECRUITMENT (sort by hiring date, merged CUT OFF groups) only when nobody has typed in it for
      * $quietMinutes, so rows never jump while someone is encoding. $pull is pullRecruitment()'s result.
      */
+    /**
+     * Same person saved twice (same name in any order + same hiring date). Keeps the older record, fills its blanks
+     * from the newer one, remembers the newer ID under OTHER IDS (so tab rows that carry it still find the person)
+     * and deletes the newer row from APPLICANTS. Tab rows are not deleted.
+     */
+    public function mergeDuplicates(bool $preview): array
+    {
+        $this->lock();
+        try {
+            $data = $this->readAll();
+            $groups = [];
+            foreach ($data['records'] as $i => $r) {
+                if (trim((string) ($r['FULL NAME'] ?? '')) === '' || ($r['HIRING DATE'] ?? '') === '') continue;
+                $groups[W::looseKey($r['FULL NAME'], $r['HIRING DATE'])][] = $i;
+            }
+            $now = new DateTimeImmutable('now');
+            $merged = []; $deleteRows = [];
+            foreach ($groups as $g) {
+                if (count($g) < 2) continue;
+                usort($g, fn($a, $b) => strcmp((string) ($data['records'][$a]['CREATED AT'] ?? ''), (string) ($data['records'][$b]['CREATED AT'] ?? '')) ?: $a <=> $b);
+                $keep = array_shift($g);
+                $rec = $data['records'][$keep];
+                $before = $rec;
+                $others = W::otherIds($rec);
+                foreach ($g as $j) {
+                    $dup = $data['records'][$j];
+                    foreach ($dup as $k => $v) {
+                        if (in_array($k, ['APPLICANT ID', 'OTHER IDS', 'CREATED AT', 'IMPORTED FROM'], true)) continue;
+                        if (trim((string) ($rec[$k] ?? '')) === '' && trim((string) $v) !== '') $rec[$k] = $v;
+                    }
+                    $others[] = $dup['APPLICANT ID'];
+                    foreach (W::otherIds($dup) as $x) $others[] = $x;
+                    $deleteRows[] = $data['rowNumbers'][$j];
+                    $merged[] = $dup['FULL NAME'] . ' -> ' . $rec['FULL NAME'] . ' (' . $rec['HIRING DATE'] . ')';
+                }
+                $rec['OTHER IDS'] = implode(',', array_values(array_unique(array_filter($others))));
+                if ($preview) continue;
+                self::computeRequirements($rec, true);
+                $rec['UPDATED AT'] = W::iso($now);
+                $rec['UPDATED BY'] = 'merge duplicates';
+                $this->writeRecord($data, $rec, $data['rowNumbers'][$keep]);
+                $this->logChanges($rec['APPLICANT ID'], $rec['FULL NAME'], $before, $rec, 'merge duplicates', $now, 'UPDATE');
+            }
+            if (!$preview && $deleteRows) { $this->sb->deleteRows(Config::MASTER, $deleteRows); $this->sb->flush(); }
+            return ['ok' => true, 'count' => count($merged), 'merged' => $merged];
+        } finally {
+            $this->unlock();
+        }
+    }
+
     public function maybeArrange(array $pull, int $quietMinutes = 10): array
     {
         if (empty($pull['hash'])) return ['arranged' => false];
