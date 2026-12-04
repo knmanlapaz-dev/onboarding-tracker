@@ -116,13 +116,54 @@ final class Store
         return $out;
     }
 
-    private static function findDuplicate(array $records, string $name, string $hiringDate): ?array
+    /**
+     * The same person already in the system? Name in any order ("Bojos, Ma. Doella" = "Ma. Doella Bojos") and
+     * (same hiring date, or a hiring date missing on either side, or the existing person is still in progress),
+     * or the same email with a matching or missing hiring date.
+     */
+    private static function findDuplicate(array $records, string $name, string $hiringDate, string $email = ''): ?array
     {
-        $key = W::nameKey($name, '');
-        foreach ($records as $r) {
-            if (W::nameKey($r['FULL NAME'] ?? '', '') !== $key) continue;
-            if ($hiringDate === '' || ($r['HIRING DATE'] ?? '') === '' || $r['HIRING DATE'] === $hiringDate) return $r;
+        $i = self::matchIndex($records, $name, $hiringDate, $email, false);
+        return $i === null ? null : $records[$i];
+    }
+
+    /** Index of the matching person (see findDuplicate). unique: null when more than one person fits. */
+    public static function matchIndex(array $records, string $name, string $hiringDate, string $email, bool $unique): ?int
+    {
+        $key = W::looseKey($name, '');
+        $email = strtolower(trim($email));
+        $tiers = [[], [], []];
+        foreach ($records as $i => $r) {
+            $d = (string) ($r['HIRING DATE'] ?? '');
+            $dateOk = $hiringDate === '' || $d === '' || $d === $hiringDate;
+            if ($key !== '|' && W::looseKey($r['FULL NAME'] ?? '', '') === $key) {
+                if ($hiringDate !== '' && $d === $hiringDate) $tiers[0][] = $i;
+                elseif ($dateOk || !in_array($r['STAGE'] ?? '', array_merge(['DEPLOYED'], Config::EXIT_STAGES), true)) $tiers[1][] = $i;
+            } elseif (str_contains($email, '@') && strtolower(trim((string) ($r['EMAIL ADDRESS'] ?? ''))) === $email && $dateOk) {
+                $tiers[2][] = $i;
+            }
         }
+        foreach ($tiers as $t) {
+            if (!$t) continue;
+            if ($unique && count($t) > 1) return null;
+            return $t[0];
+        }
+        return null;
+    }
+
+    /** Why a RECRUITMENT row can't be read safely, or null when it is fine. */
+    public static function rowProblem(array $m): ?string
+    {
+        $stage = trim((string) ($m['STAGE'] ?? ''));
+        $email = trim((string) ($m['EMAIL ADDRESS'] ?? ''));
+        $phone = trim((string) ($m['CONTACT NO.'] ?? ''));
+        $dept = trim((string) ($m['DEPARTMENT'] ?? ''));
+        $isPhone = fn($v) => (bool) preg_match('/^[\d\s+().\/-]{7,}$/', $v);
+        $isStage = fn($v) => W::normalizeStage($v) !== '' && in_array(W::normalizeStage($v), Config::STAGES, true);
+        if ($stage !== '' && (str_contains($stage, '@') || $isPhone($stage) || !$isStage($stage))) return 'APPLICATION STATUS has "' . $stage . '"';
+        if ($email !== '' && !str_contains($email, '@') && ($isPhone($email) || $isStage($email))) return 'EMAIL ADDRESS has "' . $email . '"';
+        if ($phone !== '' && (str_contains($phone, '@') || preg_match('/[A-Za-z]{4,}/', $phone))) return 'CONTACT NO. has "' . $phone . '"';
+        if ($dept !== '' && (str_contains($dept, '@') || $isPhone($dept) || preg_match('/^(FOR |DEPLOYED$|WITHDRAWN$)/i', $dept))) return 'DEPARTMENT has "' . $dept . '"';
         return null;
     }
 
@@ -151,7 +192,7 @@ final class Store
                 $before = $rec;
             } else {
                 if (($clean['FULL NAME'] ?? '') === '') throw new RuntimeException('Full name is required.');
-                $dup = self::findDuplicate($data['records'], $clean['FULL NAME'], $clean['HIRING DATE'] ?? '');
+                $dup = self::findDuplicate($data['records'], $clean['FULL NAME'], $clean['HIRING DATE'] ?? '', $clean['EMAIL ADDRESS'] ?? '');
                 if ($dup && empty($patch['__allowDuplicate'])) {
                     return ['ok' => false, 'duplicate' => true, 'record' => $dup,
                         'message' => $dup['FULL NAME'] . ' already exists (stage: ' . ($dup['STAGE'] ?: 'none') . '). Open the existing record instead, or save again to add anyway.'];
@@ -217,7 +258,7 @@ final class Store
                     $clean = self::cleanPatch(array_intersect_key($row, array_flip(Config::BATCH_FIELDS)));
                     $clean = array_filter($clean, fn($v) => $v !== '');
                     if (($clean['FULL NAME'] ?? '') === '') throw new RuntimeException('Full name is missing.');
-                    $dup = self::findDuplicate($data['records'], $clean['FULL NAME'], $clean['HIRING DATE'] ?? '');
+                    $dup = self::findDuplicate($data['records'], $clean['FULL NAME'], $clean['HIRING DATE'] ?? '', $clean['EMAIL ADDRESS'] ?? '');
                     if ($dup && !$allowDuplicates) {
                         $results[] = ['ok' => false, 'status' => 'duplicate', 'id' => $dup['APPLICANT ID'],
                             'message' => 'Already in the system (' . ($dup['STAGE'] ?: 'no stage') . ').'];
@@ -284,16 +325,21 @@ final class Store
     /** False when a tab row's values are clearly under the wrong headers (e.g. an email under APPLICATION STATUS). */
     public static function rowLooksRight(array $m): bool
     {
-        $stage = trim((string) ($m['STAGE'] ?? ''));
-        $email = trim((string) ($m['EMAIL ADDRESS'] ?? ''));
-        $phone = trim((string) ($m['CONTACT NO.'] ?? ''));
-        $dept = trim((string) ($m['DEPARTMENT'] ?? ''));
-        $isPhone = fn($v) => (bool) preg_match('/^[\d\s+().\/-]{7,}$/', $v);
-        if ($stage !== '' && (str_contains($stage, '@') || $isPhone($stage) || !in_array(W::normalizeStage($stage), Config::STAGES, true))) return false;
-        if ($email !== '' && !str_contains($email, '@') && ($isPhone($email) || W::normalizeStage($email) !== '' && in_array(W::normalizeStage($email), Config::STAGES, true))) return false;
-        if ($phone !== '' && (str_contains($phone, '@') || preg_match('/[A-Za-z]{4,}/', $phone))) return false;
-        if ($dept !== '' && (str_contains($dept, '@') || $isPhone($dept) || preg_match('/^(FOR |DEPLOYED$|WITHDRAWN$)/i', $dept))) return false;
-        return true;
+        return self::rowProblem($m) === null;
+    }
+
+    public function sheetStateFile(): string
+    {
+        $k = Config::spreadsheetId() . ($this->sb instanceof FakeSheets ? '|' . $this->sb->file() : '');
+        return sys_get_temp_dir() . '/obt_sheet_' . md5($k) . '.json';
+    }
+
+    /** What the last pull saw in RECRUITMENT: which people have a row there (id => row), and rows it couldn't read. */
+    public function sheetState(): array
+    {
+        $f = $this->sheetStateFile();
+        $j = is_file($f) ? json_decode((string) @file_get_contents($f), true) : null;
+        return is_array($j) ? $j : ['linked' => [], 'problems' => [], 'waiting' => []];
     }
 
     public function pullRecruitment(int $minGap = 20, int $max = 60): array
@@ -310,19 +356,16 @@ final class Store
             $data = $this->readAll();
             $sync = new Sync($this->sb);
             $badRows = 0; $needLayout = false;
-            $byId = []; $byKey = []; $byLoose = []; $byEmail = [];
+            $byId = [];
             foreach ($data['records'] as $i => $r) {
                 $byId[$r['APPLICANT ID']] = $i;
                 foreach (W::otherIds($r) as $x) $byId[$x] = $i;
-                $byKey[W::nameKey($r['FULL NAME'] ?? '', $r['HIRING DATE'] ?? '')][] = $i;
-                $byLoose[W::looseKey($r['FULL NAME'] ?? '', $r['HIRING DATE'] ?? '')][] = $i;
-                $e = strtolower(trim((string) ($r['EMAIL ADDRESS'] ?? '')));
-                if (str_contains($e, '@')) $byEmail[$e . '|' . ($r['HIRING DATE'] ?? '')][] = $i;
             }
             $skipFields = ['CUT OFF', 'REQUIREMENTS STATUS', 'MISSING REQUIREMENTS'];
             $now = new DateTimeImmutable('now');
             $created = 0; $updated = 0; $notes = []; $recRows = [];
             $orig = $data['records'];
+            $problems = []; $waiting = []; $linked = []; $rowOf = [];
             // RECRUITMENT: new rows become applicants. ONBOARDING: edits to people already in the system (e.g. ASSIGNED TO,
             // requirements) are brought in too; it never creates anyone.
             foreach ([['RECRUITMENT', true], ['ONBOARDING', false]] as [$tabName, $canCreate]) {
@@ -333,23 +376,57 @@ final class Store
             if (!$spec) continue;
             if ($tabName === 'RECRUITMENT') $recRows = $rows;
             $who = 'sheet edit (' . $tabName . ')';
-            foreach ($rows as $row) {
+            $idNames = [];   // ID -> name seen in this pull (a row copied with its ID belongs to someone else)
+            foreach ($rows as $ri => $row) {
                 if ($created + $updated >= $max) break;
                 $name = trim((string) ($row[$spec['nameCol'] - 1] ?? ''));
                 if ($name === '' || str_starts_with($name, "\0")) continue;
+                $sheetRow = $spec['first'] + $ri;
                 $m = self::mapRow($spec, $row);
-                if (!self::rowLooksRight($m)) { $badRows++; continue; }   // values in the wrong columns: never copy them
+                if (($why = self::rowProblem($m)) !== null) {   // values in the wrong columns: never copy them
+                    $badRows++;
+                    if ($tabName === 'RECRUITMENT') $problems[] = ['row' => $sheetRow, 'name' => $name, 'reason' => $why];
+                    continue;
+                }
                 $rowId = $m['APPLICANT ID'];
+                $forceId = false;
+                if ($rowId !== '' && isset($idNames[$rowId]) && $idNames[$rowId] !== W::looseKey($name, '')) {
+                    $rowId = ''; $forceId = true;   // same ID on two different people: this row gets its own
+                }
                 $idx = ($rowId !== '' && isset($byId[$rowId])) ? $byId[$rowId] : null;
-                if ($idx === null && $rowId === '') {
-                    $hits = $byKey[W::nameKey($name, $m['HIRING DATE'] ?? '')] ?? [];
-                    // Same person typed with the name in another order, or with the same email and hiring date
-                    if (!$hits) $hits = $byLoose[W::looseKey($name, $m['HIRING DATE'] ?? '')] ?? [];
-                    $e = strtolower(trim((string) ($m['EMAIL ADDRESS'] ?? '')));
-                    if (!$hits && str_contains($e, '@') && ($m['HIRING DATE'] ?? '') !== '') $hits = $byEmail[$e . '|' . $m['HIRING DATE']] ?? [];
-                    if (count($hits) === 1) $idx = $hits[0];
+                if ($idx === null) {
+                    $idx = self::matchIndex($data['records'], $name, (string) ($m['HIRING DATE'] ?? ''), (string) ($m['EMAIL ADDRESS'] ?? ''), true);
+                    if ($idx !== null && $rowId !== '') {
+                        // A row whose ID the system doesn't know, but the person is known: remember that ID too.
+                        $kr = $data['records'][$idx];
+                        $o = W::otherIds($kr);
+                        if (!in_array($rowId, $o, true) && $rowId !== $kr['APPLICANT ID']) {
+                            $o[] = $rowId; $kr['OTHER IDS'] = implode(',', $o);
+                            $this->writeRecord($data, $kr, $data['rowNumbers'][$idx]);
+                            $data['records'][$idx] = $kr; $orig[$idx]['OTHER IDS'] = $kr['OTHER IDS'];
+                            $byId[$rowId] = $idx;
+                        }
+                    }
+                }
+                if ($rowId !== '') $idNames[$rowId] = W::looseKey($name, '');
+                if ($idx === null && $canCreate && ($m['HIRING DATE'] ?? '') === '') {
+                    // Not added until the row has a hiring date, so a half-typed row can't create a second record later.
+                    if ($tabName === 'RECRUITMENT') $waiting[] = ['row' => $sheetRow, 'name' => $name, 'reason' => 'no HIRING DATE yet'];
+                    continue;
                 }
                 if ($idx === null && !$canCreate) continue;
+                if ($idx !== null && isset($rowOf[$tabName][$idx])) {
+                    // The same person on two rows: only the first row is read, so the two can't keep overwriting each other.
+                    if ($tabName === 'RECRUITMENT') $problems[] = ['row' => $sheetRow, 'name' => $name, 'reason' => 'same person as row ' . $rowOf[$tabName][$idx] . ' (delete one of the two rows)'];
+                    continue;
+                }
+                if ($idx !== null) $rowOf[$tabName][$idx] = $sheetRow;
+                if ($idx !== null && ($m['APPLICANT ID'] === '' || $forceId)) {
+                    // Link the row to its person: write the ID into the row (the only non-status cell the app fills in).
+                    $this->sb->write($tabName, $sheetRow, $spec['idCol'], [$data['records'][$idx]['APPLICANT ID']]);
+                    $idNames[$data['records'][$idx]['APPLICANT ID']] = W::looseKey($name, '');
+                }
+                if ($idx !== null && $tabName === 'RECRUITMENT') $linked[$data['records'][$idx]['APPLICANT ID']] = $sheetRow;
                 if ($idx !== null) {
                     $rec = $data['records'][$idx];
                     $before = $rec;
@@ -397,13 +474,15 @@ final class Store
                     $rec['UPDATED BY'] = $who;
                     $rec['IMPORTED FROM'] = 'typed in RECRUITMENT';
                     self::computeRequirements($rec);
+                    if ($forceId) $this->sb->write($tabName, $sheetRow, $spec['idCol'], [$rec['APPLICANT ID']]);
+                    if ($tabName === 'RECRUITMENT') $linked[$rec['APPLICANT ID']] = $sheetRow;
+                    $idNames[$rec['APPLICANT ID']] = W::looseKey($name, '');
+                    $rowOf[$tabName][count($data['records'])] = $sheetRow;
                     $rn = $this->writeRecord($data, $rec, null);
                     $data['records'][] = $rec;
                     $data['rowNumbers'][] = $rn;
                     $i = count($data['records']) - 1;
                     $byId[$rec['APPLICANT ID']] = $i;
-                    $byKey[W::nameKey($rec['FULL NAME'], $rec['HIRING DATE'])][] = $i;
-                    $byLoose[W::looseKey($rec['FULL NAME'], $rec['HIRING DATE'])][] = $i;
                     $this->logChanges($rec['APPLICANT ID'], $rec['FULL NAME'], [], $rec, $who, $now, 'CREATE');
                     $res = $sync->project($rec, []);
                     if (array_intersect($res['added'], ['RECRUITMENT', 'DIRECT EMPLOYEES 2026'])) $needLayout = true;
@@ -417,7 +496,10 @@ final class Store
             $hash = md5(json_encode($recRows));
             $needs = false;
             try { $needs = $sync->needsArrange('RECRUITMENT'); } catch (Throwable $e) {}
-            return ['created' => $created, 'updated' => $updated, 'skippedRows' => $badRows, 'hash' => $hash, 'needsArrange' => $needs];
+            $sheet = ['at' => W::iso($now), 'linked' => $linked, 'problems' => $problems, 'waiting' => $waiting];
+            @file_put_contents($this->sheetStateFile(), json_encode($sheet));
+            return ['created' => $created, 'updated' => $updated, 'skippedRows' => $badRows, 'hash' => $hash, 'needsArrange' => $needs,
+                'problems' => $problems, 'waiting' => $waiting];
         } finally {
             $this->unlock();
         }
@@ -742,10 +824,31 @@ final class Store
         $this->lock();
         try {
             $data = $this->readAll();
-            $groups = [];
+            // Same name in any order, and the same hiring date, or a missing hiring date, or both still in progress.
+            $byName = [];
             foreach ($data['records'] as $i => $r) {
-                if (trim((string) ($r['FULL NAME'] ?? '')) === '' || ($r['HIRING DATE'] ?? '') === '') continue;
-                $groups[W::looseKey($r['FULL NAME'], $r['HIRING DATE'])][] = $i;
+                if (trim((string) ($r['FULL NAME'] ?? '')) === '') continue;
+                $byName[W::looseKey($r['FULL NAME'], '')][] = $i;
+            }
+            $done = ['DEPLOYED', ...Config::EXIT_STAGES];
+            $groups = [];
+            foreach ($byName as $list) {
+                if (count($list) < 2) continue;
+                usort($list, fn($a, $b) => strcmp((string) ($data['records'][$a]['CREATED AT'] ?? ''), (string) ($data['records'][$b]['CREATED AT'] ?? '')) ?: $a <=> $b);
+                $clusters = [];
+                foreach ($list as $i) {
+                    $r = $data['records'][$i];
+                    $placed = false;
+                    foreach ($clusters as &$c) {
+                        $k = $data['records'][$c[0]];
+                        $d1 = (string) ($k['HIRING DATE'] ?? ''); $d2 = (string) ($r['HIRING DATE'] ?? '');
+                        $bothOpen = !in_array($k['STAGE'] ?? '', $done, true) && !in_array($r['STAGE'] ?? '', $done, true);
+                        if ($d1 === $d2 || $d1 === '' || $d2 === '' || $bothOpen) { $c[] = $i; $placed = true; break; }
+                    }
+                    unset($c);
+                    if (!$placed) $clusters[] = [$i];
+                }
+                foreach ($clusters as $c) if (count($c) > 1) $groups[] = $c;
             }
             $now = new DateTimeImmutable('now');
             $merged = []; $deleteRows = [];

@@ -93,7 +93,7 @@ function pretty(s) { return title(s).replace(/\b(nbi|tin|sss|prc|id|cv|nso|psa|b
 
 // ---------- boot ----------
 call('waBootstrap', [], function (res) {
-  CFG = res.config; SHEET_URL = res.sheetUrl;
+  CFG = res.config; SHEET_URL = res.sheetUrl; SHEET = res.sheet || SHEET;
   $('sheetLink').href = SHEET_URL;
   $('brandTitle').textContent = CFG.title || 'Onboarding';
   document.title = CFG.title || 'Onboarding Tracker';
@@ -112,7 +112,7 @@ call('waBootstrap', [], function (res) {
 }, function (e) { $('content').innerHTML = '<div class="card card-b">Could not load: ' + esc((e && e.message) || e) + '</div>'; return 'handled'; });
 
 function reload(silent) {
-  call('waListApplicants', [], function (res) { RECORDS = res.records; ACTIVITY = res.activity || ACTIVITY; render(); if (!silent) toast('Up to date'); });
+  call('waListApplicants', [], function (res) { RECORDS = res.records; ACTIVITY = res.activity || ACTIVITY; SHEET = res.sheet || SHEET; render(); if (!silent) toast('Up to date'); });
 }
 setInterval(function () { if (!DRAFT && !PENDING && document.visibilityState === 'visible' && CFG) reload(true); }, 120000);
 
@@ -379,6 +379,15 @@ function dirtyCount() { return DRAFT ? Object.keys(changes()).length : 0; }
 
 var MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 /** Same rule as the server: the 8th-22nd, or the 23rd to the 7th of the next month. */
+var SHEET = {linked: {}, problems: [], waiting: []};
+/** The RECRUITMENT row this person is typed on (encoders own those columns), or 0. */
+function sheetRow(r) {
+  if (!r || !SHEET.linked) return 0;
+  var ids = [r['APPLICANT ID']].concat(String(r['OTHER IDS'] || '').split(',').map(function (x) { return x.trim(); }));
+  for (var i = 0; i < ids.length; i++) if (ids[i] && SHEET.linked[ids[i]]) return SHEET.linked[ids[i]];
+  return 0;
+}
+function sheetLocked(key) { return CUR && sheetRow(CUR) && (CFG.sheetOwned || []).indexOf(key) !== -1; }
 function cutOffFor(ymd) {
   var d = parseD(ymd); if (!d) return '';
   var day = d.getDate(), m = d.getMonth();
@@ -390,6 +399,9 @@ function fld(key, label, o) {
   o = o || {};
   var v = DRAFT[key] || '', ch = CUR && v !== (CUR[key] || '') ? ' changed' : '';
   var list = o.list || CFG.lists[key], input;
+  if (sheetLocked(key)) {
+    return '<div class="f' + (o.full ? ' full' : '') + '"><label>' + esc(label) + ' <span class="lock" title="Typed by the encoders in the RECRUITMENT tab">🔒 sheet</span></label><input value="' + esc(v) + '" readonly tabindex="-1" title="Edit this in the RECRUITMENT tab, row ' + sheetRow(CUR) + '" style="background:#f8fafc;color:var(--muted)"></div>';
+  }
   if (o.auto) {
     var c = cutOffFor(DRAFT['HIRING DATE']) || v;
     return '<div class="f"><label>' + esc(label) + '</label><input value="' + esc(c) + '" readonly tabindex="-1" placeholder="Set when a hiring date is entered" style="background:#f8fafc;color:var(--muted)"></div>';
@@ -412,7 +424,7 @@ function drawPanel() {
   var p = reqP(r);
   var head = '<div class="p-top">' + avatar(r['FULL NAME'] || 'New', true) +
     '<div style="flex:1;min-width:0"><h2>' + esc(CUR ? displayName(CUR['FULL NAME']) : 'New applicant') + '</h2>' +
-    '<div class="meta">' + (CUR ? esc([CUR.POSITION, CUR.DEPARTMENT].filter(Boolean).join(' · ') || '—') + ' · Hiring ' + fmtD(CUR['HIRING DATE']) : 'Fill in the details, then save. They\'ll be added to RECRUITMENT and ONBOARDING.') + '</div></div>' +
+    '<div class="meta">' + (CUR ? esc([CUR.POSITION, CUR.DEPARTMENT].filter(Boolean).join(' · ') || '—') + ' · Hiring ' + fmtD(CUR['HIRING DATE']) : 'Fill in the details, then save. They are tracked here only; to have them in the Google Sheet, type them in the RECRUITMENT tab instead.') + '</div></div>' +
     stageChip(r.STAGE) + '<button class="btn ghost sm" onclick="closePanel()" title="Close">✕</button></div>';
   if (CUR) {
     head += '<div class="stepper">' + flow.map(function (s, i) {
@@ -423,6 +435,7 @@ function drawPanel() {
     (isExit(CUR) ? '<button class="btn sm" onclick="advance(\'' + ACTIVE[0] + '\')">Bring back to pipeline</button>' : '<button class="btn sm danger" onclick="openExit()">Withdraw / cancel</button>') +
     '</div>';
   }
+  if (CUR && sheetRow(CUR)) head += '<div class="sheet-note">🔒 Name, job, contact and pay details come from the RECRUITMENT tab (row ' + sheetRow(CUR) + '). Change them there; stage, requirements and verification are saved here and copied to the sheet.</div>';
   head += '<div class="tabs">' + [['overview', 'Overview'], ['requirements', 'Requirements <span class="badge">' + p.d + '/' + p.t + '</span>'], ['approvals', 'Approvals & contract']]
     .concat(CUR ? [['activity', 'Activity']] : []).map(function (t) {
       return '<button class="' + (TAB === t[0] ? 'on' : '') + '" onclick="TAB=\'' + t[0] + '\';drawPanel()">' + t[1] + '</button>';
@@ -729,7 +742,7 @@ function mRows(field, scope) {
 }
 function renderMissing() {
   $('pageTitle').textContent = 'Missing info';
-  $('pageSub').textContent = 'People with blank fields. Click a person to fill them in; the Google Sheet updates when you save.';
+  $('pageSub').textContent = 'People with blank fields. Details marked 🔒 sheet are fixed in the RECRUITMENT tab; the rest can be filled in here.';
   var all = mRows('');
   var counts = MFIELDS.map(function (f) { return all.filter(function (r) { return mMissing(r).indexOf(f) !== -1; }).length; });
   var list = MF.field ? all.filter(function (r) { return mMissing(r).indexOf(MF.field) !== -1; }) : all;
@@ -743,7 +756,13 @@ function renderMissing() {
       '<td>' + stageChip(r.STAGE) + '</td><td>' + (r['HIRING DATE'] ? fmtD(r['HIRING DATE']) : '<span class="miss">—</span>') + '</td>' +
       '<td>' + m.map(function (f) { return '<span class="mchip' + (f === MF.field ? ' hl' : '') + '">' + esc(pretty(f)) + '</span>'; }).join(' ') + '</td><td class="num">' + m.length + '</td></tr>';
   }).join('');
-  $('content').innerHTML =
+  var sp = (SHEET.problems || []).concat(SHEET.waiting || []);
+  var sheetCard = sp.length ? '<div class="card sheet-issues"><div class="filters"><b>RECRUITMENT rows the system can\'t read yet (' + sp.length + ')</b>' +
+    (SHEET_URL ? '<a class="btn sm" target="_blank" rel="noopener" href="' + esc(SHEET_URL) + '">Open the Google Sheet</a>' : '') + '</div>' +
+    '<div class="tbl-wrap"><table class="tbl"><thead><tr><th class="num">Row</th><th>Name in the sheet</th><th>What to fix</th></tr></thead><tbody>' +
+    sp.slice().sort(function (a, b) { return a.row - b.row; }).map(function (p) { return '<tr><td class="num">' + p.row + '</td><td>' + esc(p.name) + '</td><td>' + esc(p.reason) + '</td></tr>'; }).join('') +
+    '</tbody></table></div><div class="mnote">These rows are left alone until they are fixed in the sheet. Nothing is copied from them.</div></div>' : '';
+  $('content').innerHTML = sheetCard +
     '<div class="mtiles">' + tiles + '</div>' +
     '<div class="card"><div class="filters">' +
     '<select onchange="MF.scope=this.value;render()">' + scopes.map(function (s) { return '<option value="' + s[0] + '"' + (s[0] === MF.scope ? ' selected' : '') + '>' + s[1] + '</option>'; }).join('') + '</select>' +
@@ -815,7 +834,7 @@ function openBatch() {
 }
 function bStep1(msg) {
   $('batchBody').innerHTML =
-    '<p>Add many applicants at once. Use the template, or copy rows straight from a Google Sheet. Each person is added to the system and to the RECRUITMENT and ONBOARDING tabs, the same as <b>Add applicant</b>.</p>' +
+    '<p>Add many applicants at once. Use the template, or copy rows straight from a Google Sheet. Each person is added to the system, the same as <b>Add applicant</b>. They are not added to the Google Sheet; the encoders type people into the RECRUITMENT tab.</p>' +
     '<div class="bcols">' + BCOLS.map(function (c) { return '<span>' + esc(c[0]) + '</span>'; }).join('') + '</div>' +
     '<div class="bopts"><button class="btn" onclick="bTemplate()">⬇ Download template</button>' +
     '<label class="btn primary">⬆ Choose Excel or CSV file<input type="file" accept=".xlsx,.xls,.csv" style="display:none" onchange="bFile(this.files[0])"></label></div>' +

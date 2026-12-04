@@ -19,6 +19,17 @@ function pull_safely(Store $store): ?array
         return ['error' => $e->getMessage()];
     }
 }
+/** Fields the encoders own in RECRUITMENT: shown read-only in the app for people who have a row there. */
+function sheet_owned(): array
+{
+    foreach (Sync::specs() as $sp) {
+        if ($sp['name'] !== 'RECRUITMENT') continue;
+        $only = Sync::writeOnly('RECRUITMENT');
+        if ($only === null) return [];
+        return array_values(array_diff(array_values($sp['fields']), $only, ['CUT OFF']));
+    }
+    return [];
+}
 try {
     $store = new Store(app_backend());
     if ($_SERVER['REQUEST_METHOD'] === 'POST') same_origin_or_die();
@@ -36,12 +47,14 @@ try {
                     'title' => Config::APP_TITLE, 'stages' => Config::STAGES, 'exitStages' => Config::EXIT_STAGES,
                     'lists' => Config::LISTS, 'requirements' => Config::REQUIREMENTS,
                     'requirementValues' => Config::REQUIREMENT_VALUES, 'dateFields' => Config::DATE_FIELDS,
+                    'sheetOwned' => sheet_owned(),
                 ],
+                'sheet' => $store->sheetState(),
                 'records' => $has ? $store->readAll()['records'] : [],
             ]);
         case 'list':
             $pull = pull_safely($store);
-            json_out(['ok' => true, 'pull' => $pull, 'records' => $store->readAll()['records'], 'activity' => $store->recentActivity(25)]);
+            json_out(['ok' => true, 'pull' => $pull, 'records' => $store->readAll()['records'], 'activity' => $store->recentActivity(25), 'sheet' => $store->sheetState()]);
         case 'extractColumns':
             // Column titles exactly as in the DIRECT EMPLOYEES 2026 tab, with the APPLICANTS field each one shows.
             $spec = null;

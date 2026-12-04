@@ -16,6 +16,8 @@ final class FakeSheets implements SheetBackend
         $this->db = is_readable($file) ? (json_decode((string) file_get_contents($file), true) ?: ['sheets' => []]) : ['sheets' => []];
     }
 
+    public function file(): string { return $this->file; }
+
     public function save(): void
     {
         file_put_contents($this->file, json_encode($this->db), LOCK_EX);
