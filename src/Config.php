@@ -41,6 +41,13 @@ final class Config
      */
     public const COPY_ONLY = true;
 
+    /**
+     * Tabs the app reads and writes (person's rule, 2026-12-04): only RECRUITMENT. ONBOARDING columns (ASSIGNED TO,
+     * requirements, follow-ups...) live in the app / APPLICANTS tab instead. The other tabs are left exactly as they are.
+     * To turn a tab back on, add its name here.
+     */
+    public const SYNC_TABS = ['RECRUITMENT'];
+
     public const TAB_RULES = [
         // Everyone stays in RECRUITMENT whatever their stage (person's rule, 2026-12-03); other tabs get a copy.
         'RECRUITMENT' => self::STAGES,

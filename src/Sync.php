@@ -16,6 +16,9 @@ final class Sync
     private SheetBackend $sb;
     public bool $dry;
     /** Move rows that sit under the wrong cut-off label (off: the arrange step sorts the tab instead). */
+    /** Tests can switch tabs on; null = Config::SYNC_TABS. */
+    public static ?array $syncTabs = null;
+
     public bool $regroup = false;
     private array $tabs = [];
 
@@ -114,8 +117,9 @@ final class Sync
                 'fields' => $wd, 'cutoffCol' => 1, 'remove' => 'delete', 'map' => 'withdraw', 'defaultStage' => 'WITHDRAWN', 'formulaCols' => []],
         ];
         $out = [];
+        $on = self::$syncTabs ?? Config::SYNC_TABS;
         foreach ($all as $s) {
-            if (!isset($r[$s['name']])) continue;
+            if (!isset($r[$s['name']]) || !in_array($s['name'], $on, true)) continue;
             $s['stages'] = $r[$s['name']];
             if (isset(self::$headerFields[$s['name']])) $s = self::withFields($s, self::$headerFields[$s['name']]);
             $out[] = $s;
