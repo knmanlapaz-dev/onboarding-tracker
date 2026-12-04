@@ -37,6 +37,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 json_out($store->tidy($preview, max(0, (int) ($in['offset'] ?? 0)), $preview ? 1000000 : 15));
             case 'layout':
                 json_out($store->fixLayout());
+            case 'clean':
+                json_out($store->cleanEmptyRows(!empty($in['preview']), false));
             case 'merge':
                 json_out($store->mergeDuplicates(!empty($in['preview'])));
             default:
@@ -126,6 +128,14 @@ header('Referrer-Policy: no-referrer');
     <button class="primary" onclick="merge(false)">Merge now</button>
     <pre id="out5"></pre>
   </div>
+
+  <div class="card">
+    <h2><span class="num">6</span>Clear leftover status cells</h2>
+    <p>Finds RECRUITMENT rows that have no name and nothing typed in them except APPLICATION STATUS, REQUIREMENTS STATUS, VERIFIED BY, DATE VERIFIED or the Applicant ID: leftovers from people whose details were deleted. Clears only those cells. Rows with anything else typed in them are not touched. Run it when nobody is encoding.</p>
+    <button onclick="clean(true)">Preview</button>
+    <button class="primary" onclick="clean(false)">Clear now</button>
+    <pre id="out6"></pre>
+  </div>
 </div>
 <script>
 function $(id) { return document.getElementById(id); }
@@ -189,6 +199,13 @@ function arrange() {
     var r = d.RECRUITMENT || {};
     show('out4', typeof r === 'string' ? r : 'Done: ' + (r.rows || 0) + ' rows in ' + (r.groups || 0) + ' cut-off groups.', typeof r === 'string' ? 'bad' : 'ok');
   }).catch(function (e) { show('out4', e.message, 'bad'); });
+}
+function clean(preview) {
+  if (!preview && !confirm('Clear the leftover status cells now?')) return;
+  busy(true); show('out6', 'Working…');
+  post({action: 'clean', preview: preview}).then(function (d) {
+    show('out6', (preview ? 'PREVIEW (nothing changed)\n' : 'DONE\n') + (d.rows.length ? (preview ? 'Rows to clear: ' : 'Cleared rows: ') + d.rows.join(', ') : 'No leftover cells found.'), preview ? '' : 'ok');
+  }).catch(function (e) { show('out6', e.message, 'bad'); }).finally(function () { busy(false); });
 }
 function merge(preview) {
   if (!preview && !confirm('Merge the duplicates now?')) return;

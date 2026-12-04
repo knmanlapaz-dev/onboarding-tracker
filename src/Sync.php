@@ -559,8 +559,11 @@ final class Sync
     {
         $spec = $st['spec'];
         $out = [];
+        $needName = self::writeOnly($spec['name']) !== null;
         foreach ($st['values'] as $i => $v) {
             $id = trim((string) ($v[$spec['idCol'] - 1] ?? ''));
+            // A row whose name was deleted is no longer that person's row: never write into it.
+            if ($needName && trim((string) ($v[$spec['nameCol'] - 1] ?? '')) === '') continue;
             if ($id !== '' && isset($ids[$id])) $out[] = $i;
         }
         if (trim((string) ($rec['FULL NAME'] ?? '')) !== '') {

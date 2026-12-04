@@ -493,13 +493,15 @@ final class Store
             }
             }
             $this->sb->flush();
+            $cleaned = [];
+            try { $cleaned = $this->cleanEmptyRows(false, true, $recRows)['rows']; } catch (Throwable $e) {}
             $hash = md5(json_encode($recRows));
             $needs = false;
             try { $needs = $sync->needsArrange('RECRUITMENT'); } catch (Throwable $e) {}
             $sheet = ['at' => W::iso($now), 'linked' => $linked, 'problems' => $problems, 'waiting' => $waiting];
             @file_put_contents($this->sheetStateFile(), json_encode($sheet));
             return ['created' => $created, 'updated' => $updated, 'skippedRows' => $badRows, 'hash' => $hash, 'needsArrange' => $needs,
-                'problems' => $problems, 'waiting' => $waiting];
+                'problems' => $problems, 'waiting' => $waiting, 'cleanedRows' => $cleaned];
         } finally {
             $this->unlock();
         }
@@ -883,6 +885,40 @@ final class Store
         } finally {
             $this->unlock();
         }
+    }
+
+    /**
+     * RECRUITMENT rows with no name and nothing typed except the app's own cells (status columns, Applicant ID):
+     * left behind when a person's details were deleted. Clears those cells so the row is truly empty.
+     * withIdOnly: only rows that still carry an Applicant ID (certainly the app's leftovers; safe while people type).
+     */
+    public function cleanEmptyRows(bool $preview, bool $withIdOnly, ?array $rows = null): array
+    {
+        $spec = null;
+        foreach (Sync::specs() as $sp) if ($sp['name'] === 'RECRUITMENT') $spec = $sp;
+        $only = Sync::writeOnly('RECRUITMENT');
+        if (!$spec || $only === null || !isset($this->sb->meta()['RECRUITMENT'])) return ['ok' => true, 'rows' => []];
+        if ($rows === null) { $sync = new Sync($this->sb, true); $rows = $sync->tabValues('RECRUITMENT') ?? []; }
+        $appCols = [$spec['idCol']];
+        foreach ($spec['fields'] as $c => $f) if (in_array($f, $only, true)) $appCols[] = $c;
+        $found = [];
+        foreach ($rows as $i => $v) {
+            if (trim((string) ($v[$spec['nameCol'] - 1] ?? '')) !== '') continue;
+            $hasId = trim((string) ($v[$spec['idCol'] - 1] ?? '')) !== '';
+            if ($withIdOnly && !$hasId) continue;
+            $appFilled = false; $other = false;
+            foreach ($v as $ci => $x) {
+                $c = $ci + 1;
+                if (trim((string) $x) === '' || str_starts_with((string) $x, "\0") || $c === $spec['cutoffCol']) continue;
+                if (in_array($c, $appCols, true)) $appFilled = true; else { $other = true; break; }
+            }
+            if ($appFilled && !$other) $found[] = $spec['first'] + $i;
+        }
+        if (!$preview && $found) {
+            foreach ($found as $r) foreach ($appCols as $c) $this->sb->write('RECRUITMENT', $r, $c, ['']);
+            $this->sb->flush();
+        }
+        return ['ok' => true, 'rows' => $found];
     }
 
     public function maybeArrange(array $pull, int $quietMinutes = 10): array
