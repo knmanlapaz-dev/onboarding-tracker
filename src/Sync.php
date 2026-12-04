@@ -18,6 +18,14 @@ final class Sync
     /** Move rows that sit under the wrong cut-off label (off: the arrange step sorts the tab instead). */
     /** Tests can switch tabs on; null = Config::SYNC_TABS. */
     public static ?array $syncTabs = null;
+    /** Tests can lift the write limits; null = Config::TAB_WRITE_ONLY. */
+    public static ?array $writeOnly = null;
+
+    public static function writeOnly(string $tab): ?array
+    {
+        $w = self::$writeOnly ?? Config::TAB_WRITE_ONLY;
+        return $w[$tab] ?? null;
+    }
 
     public bool $regroup = false;
     private array $tabs = [];
@@ -516,6 +524,8 @@ final class Sync
                     rsort($extras);
                     foreach ($extras as $i) $this->removeRow($st, $i);
                     $res['duplicatesRemoved'] += count($extras);
+                } elseif (self::writeOnly($spec['name']) !== null) {
+                    // Encoders add the rows in this tab; the app never adds one.
                 } else {
                     $idx = $this->newRowIndex($st, $rec);
                     $this->writeRow($st, $idx, $rec, true, $allowBlank);
@@ -597,6 +607,13 @@ final class Sync
         $target = [];
         foreach ($spec['fields'] as $c => $f) $target[$c] = self::tabValue($spec, $f, $rec);
         $target[$spec['idCol']] = (string) $rec['APPLICANT ID'];
+        $only = self::writeOnly($spec['name']);
+        if ($only !== null) {
+            foreach ($target as $c => $_) {
+                if ($c === $spec['idCol']) { if (trim((string) ($cur[$c - 1] ?? '')) !== '') unset($target[$c]); continue; }   // fill a missing ID only
+                if (!in_array($spec['fields'][$c] ?? '', $only, true)) unset($target[$c]);
+            }
+        }
         ksort($target);
         $changes = [];
         foreach ($target as $c => $v) {

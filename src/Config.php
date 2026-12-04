@@ -48,6 +48,18 @@ final class Config
      */
     public const SYNC_TABS = ['RECRUITMENT'];
 
+    /**
+     * Columns the app may write in a tab (person's rule, 2026-12-04). Encoders own every other column of RECRUITMENT:
+     * the app reads them but never writes them, never adds rows and never moves rows by itself.
+     * The Applicant ID column (U) is still filled in so a row stays linked to its person.
+     */
+    public const TAB_WRITE_ONLY = [
+        'RECRUITMENT' => ['STAGE', 'REQUIREMENTS STATUS', 'VERIFIED BY', 'DATE VERIFIED'],
+    ];
+
+    /** Re-sort RECRUITMENT and rebuild the CUT OFF column by itself after 10 quiet minutes. Off: only the setup button does it. */
+    public const AUTO_ARRANGE = false;
+
     public const TAB_RULES = [
         // Everyone stays in RECRUITMENT whatever their stage (person's rule, 2026-12-03); other tabs get a copy.
         'RECRUITMENT' => self::STAGES,

@@ -784,6 +784,7 @@ final class Store
 
     public function maybeArrange(array $pull, int $quietMinutes = 10): array
     {
+        if (!Config::AUTO_ARRANGE) return ['arranged' => false];
         if (empty($pull['hash'])) return ['arranged' => false];
         $f = sys_get_temp_dir() . '/obt_quiet_' . md5(Config::spreadsheetId());
         $prev = is_file($f) ? json_decode((string) @file_get_contents($f), true) : null;
