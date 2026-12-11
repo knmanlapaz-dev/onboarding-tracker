@@ -894,11 +894,12 @@ final class Store
      */
     public function cleanEmptyRows(bool $preview, bool $withIdOnly, ?array $rows = null): array
     {
-        $spec = null;
-        foreach (Sync::specs() as $sp) if ($sp['name'] === 'RECRUITMENT') $spec = $sp;
         $only = Sync::writeOnly('RECRUITMENT');
-        if (!$spec || $only === null || !isset($this->sb->meta()['RECRUITMENT'])) return ['ok' => true, 'rows' => []];
+        if ($only === null || !isset($this->sb->meta()['RECRUITMENT'])) return ['ok' => true, 'rows' => []];
         if ($rows === null) { $sync = new Sync($this->sb, true); $rows = $sync->tabValues('RECRUITMENT') ?? []; }
+        $spec = null;
+        foreach (Sync::specs() as $sp) if ($sp['name'] === 'RECRUITMENT') $spec = $sp;   // after loading: columns from the header
+        if (!$spec) return ['ok' => true, 'rows' => []];
         $appCols = [$spec['idCol']];
         foreach ($spec['fields'] as $c => $f) if (in_array($f, $only, true)) $appCols[] = $c;
         $found = [];

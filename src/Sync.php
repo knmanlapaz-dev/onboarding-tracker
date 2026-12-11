@@ -38,6 +38,8 @@ final class Sync
 
     /** Columns found from each tab's own header row (tab name => [col => field]). */
     private static array $headerFields = [];
+    /** Column where each tab's header row says APPLICANT ID (found when the tab is loaded). */
+    private static array $headerIds = [];
 
     /** Header text (any spelling) => APPLICANTS field, for the RECRUITMENT / DIRECT EMPLOYEES layout. */
     private const HEADER_ALIASES = [
@@ -113,7 +115,8 @@ final class Sync
         ];
         $r = Config::TAB_RULES;
         $all = [
-            ['name' => 'RECRUITMENT', 'headerRow' => 4, 'first' => 5, 'width' => 21, 'idCol' => 21, 'nameCol' => 4, 'dateCol' => 2,
+            // APPLICANT ID is in column V (person's change, 2026-12-11); the header row decides if it moves again.
+            ['name' => 'RECRUITMENT', 'headerRow' => 4, 'first' => 5, 'width' => 22, 'idCol' => 22, 'scan' => 26, 'nameCol' => 4, 'dateCol' => 2,
                 'fields' => $rec, 'cutoffCol' => 1, 'remove' => 'clear', 'map' => 'recruitment', 'formulaCols' => []],
             ['name' => 'ONBOARDING', 'headerRow' => 1, 'first' => 2, 'width' => 43, 'idCol' => 6, 'nameCol' => 7, 'dateCol' => 3,
                 'fields' => $onb, 'cutoffCol' => 0, 'remove' => 'delete', 'map' => 'onboarding', 'formulaCols' => [5]],
@@ -129,7 +132,9 @@ final class Sync
         foreach ($all as $s) {
             if (!isset($r[$s['name']]) || !in_array($s['name'], $on, true)) continue;
             $s['stages'] = $r[$s['name']];
+            if (isset(self::$headerIds[$s['name']])) $s['idCol'] = self::$headerIds[$s['name']];
             if (isset(self::$headerFields[$s['name']])) $s = self::withFields($s, self::$headerFields[$s['name']]);
+            if (isset(self::$headerIds[$s['name']])) $s['width'] = max([$s['idCol'], ...array_keys($s['fields'])]);
             $out[] = $s;
         }
         return $out;
@@ -146,20 +151,32 @@ final class Sync
         if (!$specs) return;
         $reqs = [];
         foreach ($specs as $s) {
-            $reqs[] = [$s['name'], $s['headerRow'], $s['headerRow'], $s['width']];
-            $reqs[] = [$s['name'], $s['first'], null, $s['width']];
+            $reqs[] = [$s['name'], $s['headerRow'], $s['headerRow'], $s['scan'] ?? $s['width']];
+            $reqs[] = [$s['name'], $s['first'], null, $s['scan'] ?? $s['width']];
         }
         $fmt = $this->sb->read($reqs, 'FORMATTED_VALUE');
         $rawReqs = [];
-        foreach ($specs as $s) $rawReqs[] = [$s['name'], $s['first'], null, $s['width']];
+        foreach ($specs as $s) $rawReqs[] = [$s['name'], $s['first'], null, $s['scan'] ?? $s['width']];
         $raw = $this->sb->read($rawReqs, 'UNFORMATTED_VALUE');
         $formReqs = [];
         foreach ($specs as $s) foreach ($s['formulaCols'] as $c) $formReqs[] = [$s['name'], $s['first'], $s['first'], $c];
         $forms = $formReqs ? $this->sb->read($formReqs, 'FORMULA') : [];
         $fi = 0;
         foreach ($specs as $k => $s) {
-            $hf = self::fieldsFromHeader($s, $fmt[$k * 2][0] ?? []);
+            $head = $fmt[$k * 2][0] ?? [];
+            foreach ($head as $c0 => $h) {
+                if (preg_replace('/[^A-Z]/', '', strtoupper((string) $h)) === 'APPLICANTID') {
+                    self::$headerIds[$s['name']] = $c0 + 1; $s['idCol'] = $c0 + 1;
+                    break;
+                }
+            }
+            $hf = self::fieldsFromHeader($s, $head);
             if ($hf !== null) { self::$headerFields[$s['name']] = $hf; $s = self::withFields($s, $hf); }
+            elseif (self::writeOnly($s['name']) !== null) {
+                // Never guess columns in a tab the encoders type in: a wrong guess would write into the wrong column.
+                throw new RuntimeException($s['name'] . ': the header row (row ' . $s['headerRow'] . ') could not be read, so nothing was written. Check that the column titles are in row ' . $s['headerRow'] . '.');
+            }
+            if (isset(self::$headerIds[$s['name']])) $s['width'] = max([$s['idCol'], ...array_keys($s['fields'])]);
             $header = trim((string) ($fmt[$k * 2][0][$s['idCol'] - 1] ?? ''));
             if ($header !== 'APPLICANT ID') {
                 if ($header !== '') throw new RuntimeException($s['name'] . ': column ' . W::colLetter($s['idCol']) . ' should be APPLICANT ID but is "' . $header . '".');
