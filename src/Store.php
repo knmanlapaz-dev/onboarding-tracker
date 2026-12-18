@@ -625,24 +625,28 @@ final class Store
             if ($r['APPLICANT ID'] ?? '') $seenIds[$r['APPLICANT ID']] = true;
             foreach (W::otherIds($r) as $x) $seenIds[$x] = true;
             $seenNames[W::nameKey($r['FULL NAME'] ?? '', $r['HIRING DATE'] ?? '')] = true;
+            $seenNames[W::looseKey($r['FULL NAME'] ?? '', $r['HIRING DATE'] ?? '')] = true;
         }
         $stats = ['read' => 0, 'merged' => 0, 'alreadyThere' => 0, 'added' => 0];
         $byKey = []; $order = [];
         $reader = new Sync($this->sb, true);
         $ranks = ['RECRUITMENT' => 1, 'ONBOARDING' => 2, 'COMPLETE REQUIREMENTS' => 3, 'DIRECT EMPLOYEES 2026' => 4, 'WITHDRAW' => 5];
-        $specs = [];
+        $specs = []; $tabValues = [];
+        foreach (Sync::specs() as $s) $tabValues[$s['name']] = $reader->tabValues($s['name']) ?? [];
+        // Specs AFTER loading: columns as each tab's header row shows them (a new column, e.g. EMPLOYEE NO., shifts them).
         foreach (Sync::specs() as $s) $specs[$s['name']] = $s;
         foreach ($ranks as $name => $rank) {
             if (!isset($specs[$name])) continue;
-            $values = $reader->tabValues($name) ?? [];
+            $values = $tabValues[$name] ?? [];
             foreach ($values as $row) {
                 $r = self::mapRow($specs[$name], $row);
                 if (($r['FULL NAME'] ?? '') === '') continue;
+                if (self::rowProblem($r) !== null) continue;   // values under the wrong headers: never import them
                 $stats['read']++;
                 if ($name === 'DIRECT EMPLOYEES 2026') $r['STAGE'] = 'DEPLOYED';
                 $r['__rank'] = $rank;
                 $r['IMPORTED FROM'] = $name;
-                if ((($r['APPLICANT ID'] ?? '') !== '' && isset($seenIds[$r['APPLICANT ID']])) || isset($seenNames[W::nameKey($r['FULL NAME'], $r['HIRING DATE'] ?? '')])) {
+                if ((($r['APPLICANT ID'] ?? '') !== '' && isset($seenIds[$r['APPLICANT ID']])) || isset($seenNames[W::nameKey($r['FULL NAME'], $r['HIRING DATE'] ?? '')]) || isset($seenNames[W::looseKey($r['FULL NAME'], $r['HIRING DATE'] ?? '')])) {
                     $stats['alreadyThere']++;
                     continue;
                 }
@@ -979,6 +983,58 @@ final class Store
         }
         if (!$preview && $out) $this->sb->flush();
         return ['ok' => true, 'rows' => $out];
+    }
+
+    /**
+     * Records made when a column (EMPLOYEE NO.) was added and the import read the tab one column off: the FULL NAME
+     * holds an employee number and POSITION holds the real person's name. Removes them from APPLICANTS; anything that
+     * was filled in on them in the app (assigned to, requirements, notes...) is copied to the real person when blank there.
+     */
+    public function removeShifted(bool $preview): array
+    {
+        $this->lock();
+        try {
+            $data = $this->readAll();
+            $byName = [];
+            foreach ($data['records'] as $i => $r) $byName[W::looseKey($r['FULL NAME'] ?? '', '')][] = $i;
+            $sheetFields = array_merge(array_values(Sync::specs()[0]['fields'] ?? []), ['FULL NAME', 'POSITION', 'DEPARTMENT', 'EMPLOYMENT STATUS',
+                'HIRING DATE', 'CUT OFF', 'BASIC SALARY', 'ALLOWANCES', 'CONTACT NO.', 'EMAIL ADDRESS', 'DATE ENCODED', 'ENCODED BY', 'STAGE']);
+            $skip = array_merge($sheetFields, ['APPLICANT ID', 'OTHER IDS', 'CREATED AT', 'UPDATED AT', 'UPDATED BY', 'IMPORTED FROM', 'REQUIREMENTS STATUS', 'MISSING REQUIREMENTS']);
+            $now = new DateTimeImmutable('now');
+            $out = []; $del = []; $writes = [];
+            foreach ($data['records'] as $i => $r) {
+                $name = trim((string) ($r['FULL NAME'] ?? ''));
+                if (!preg_match('/^[A-Z]{0,3}\d{2}-?\d{2,}$/i', $name) && !preg_match('/^\d+$/', $name)) continue;   // an employee number, not a name
+                $real = $byName[W::looseKey($r['POSITION'] ?? '', '')] ?? [];
+                $real = array_values(array_filter($real, fn($j) => $j !== $i));
+                $row = ['bad' => $name . ' / ' . ($r['POSITION'] ?? ''), 'real' => $real ? $data['records'][$real[0]]['FULL NAME'] : ''];
+                $out[] = $row;
+                if (!$real) continue;   // no matching person: left alone, listed so it can be checked by hand
+                $del[] = $data['rowNumbers'][$i];
+                $k = $real[0];
+                $rec = $writes[$k] ?? $data['records'][$k];
+                foreach ($r as $f => $v) {
+                    if (in_array($f, $skip, true) || trim((string) $v) === '') continue;
+                    $cur = trim((string) ($rec[$f] ?? ''));
+                    if ($cur === '' || (in_array($f, Config::REQUIREMENTS, true) && $cur === 'PENDING' && $v !== 'PENDING')) $rec[$f] = $v;
+                }
+                $o = W::otherIds($rec); $o[] = $r['APPLICANT ID']; $rec['OTHER IDS'] = implode(',', array_values(array_unique(array_filter($o))));
+                $writes[$k] = $rec;
+            }
+            if (!$preview) {
+                foreach ($writes as $k => $rec) {
+                    $before = $data['records'][$k];
+                    self::computeRequirements($rec, true);
+                    $rec['UPDATED AT'] = W::iso($now); $rec['UPDATED BY'] = 'fix shifted import';
+                    $this->writeRecord($data, $rec, $data['rowNumbers'][$k]);
+                    $this->logChanges($rec['APPLICANT ID'], $rec['FULL NAME'], $before, $rec, 'fix shifted import', $now, 'UPDATE');
+                }
+                if ($del) { $this->sb->deleteRows(Config::MASTER, $del); $this->sb->flush(); }
+            }
+            return ['ok' => true, 'rows' => $out, 'removed' => count($del)];
+        } finally {
+            $this->unlock();
+        }
     }
 
     public function maybeArrange(array $pull, int $quietMinutes = 10): array
