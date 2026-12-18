@@ -37,6 +37,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 json_out($store->tidy($preview, max(0, (int) ($in['offset'] ?? 0)), $preview ? 1000000 : 15));
             case 'layout':
                 json_out($store->fixLayout());
+            case 'shifted':
+                json_out($store->removeShifted(!empty($in['preview'])));
             case 'emails':
                 json_out($store->repairEmails(!empty($in['preview'])));
             case 'clean':
@@ -146,6 +148,14 @@ header('Referrer-Policy: no-referrer');
     <button class="primary" onclick="emails(false)">Repair now</button>
     <pre id="out7"></pre>
   </div>
+
+  <div class="card">
+    <h2><span class="num">8</span>Remove records read one column off</h2>
+    <p>Finds people whose name in the system is an employee number (for example "N26-1549") and whose position is a person's name. They were made when a column was added to RECRUITMENT and the import read the tab one column off. Each is removed from the system; anything filled in on it in the app is kept on the real person. Nothing in the Google Sheet is changed.</p>
+    <button onclick="shifted(true)">Preview</button>
+    <button class="primary" onclick="shifted(false)">Remove now</button>
+    <pre id="out8"></pre>
+  </div>
 </div>
 <script>
 function $(id) { return document.getElementById(id); }
@@ -209,6 +219,14 @@ function arrange() {
     var r = d.RECRUITMENT || {};
     show('out4', typeof r === 'string' ? r : 'Done: ' + (r.rows || 0) + ' rows in ' + (r.groups || 0) + ' cut-off groups.', typeof r === 'string' ? 'bad' : 'ok');
   }).catch(function (e) { show('out4', e.message, 'bad'); });
+}
+function shifted(preview) {
+  if (!preview && !confirm('Remove these records now?')) return;
+  busy(true); show('out8', 'Working…');
+  post({action: 'shifted', preview: preview}).then(function (d) {
+    var lines = d.rows.map(function (r) { return r.bad + '  ->  ' + (r.real ? 'same person as ' + r.real : 'NO MATCH, left alone (check by hand)'); });
+    show('out8', (preview ? 'PREVIEW (nothing changed)\n' : 'DONE, removed ' + d.removed + '\n') + (lines.length ? lines.join('\n') : 'Nothing found.'), preview ? '' : 'ok');
+  }).catch(function (e) { show('out8', e.message, 'bad'); }).finally(function () { busy(false); });
 }
 function emails(preview) {
   if (!preview && !confirm('Repair the EMAIL ADDRESS cells now?')) return;
